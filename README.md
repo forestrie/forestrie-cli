@@ -289,14 +289,15 @@ complete-grant: leaf       — mmrIndex 0 (recovered from massif)
 complete-grant: entry id   — 01010101010101010000000000000000 (idtimestamp from massif)
 complete-grant: proof      — 1 node(s) to peak 1/2
 complete-grant: checkpoint — sealed size 4, delegation cert copied: no
-complete-grant: receipt    — 118 bytes attached (header 396)
+complete-grant: receipt    — 118 bytes attached (header 394)
 ```
 
 Self-creates the `Forestrie-Grant` header from a checkpoint, without an
 operator round-trip: it locates the grant's leaf in the local `--massif` blob
 by its commitment hash (recovering the `mmrIndex` and the sequenced
 idtimestamp), rebuilds the inclusion receipt against the checkpoint's pre-signed
-peak, and attaches the receipt + idtimestamp — the same completed bearer
+peak, and attaches the receipt (in the array at header 394; its ts-leaf-data
+carries the idtimestamp) — the same completed bearer
 `register-grant` produces online. `--massif` is required (it carries the leaf);
 `--idtimestamp <hex|path>` is a fallback for the rare massif with no index
 region.
@@ -332,22 +333,23 @@ receipt.
 When log growth buries the peak a receipt commits to, **freshen** re-anchors
 it to the current sealed state without tiles. `resolve-receipt --receipt
 <stale>` plus a tile-free source extends the receipt's old inclusion path to
-the latest peak and re-emits it. The leaf value is recomputed exactly as
-`verify` does, from the same leaf inputs: `--payload <statement>` for statement
-receipts, or `--committed-grant`/`--committed-grant-file` for grant receipts
-(both with `--entry-id`).
+the latest peak and re-emits it. The leaf is recomputed exactly as
+`verify` does, from the same entry-digest inputs: `--payload <statement>` for statement
+receipts, or `--committed-grant`/`--committed-grant-file` for grant receipts.
+The idtimestamp is read from the stale receipt's own ts-leaf-data, so no
+`--entry-id` is needed.
 
 ```bash
 # a STATEMENT receipt from a retained .sth chain (emitted under the chain's tail)
 forestrie resolve-receipt \
   --receipt stale.cbor --checkpoint-chain ./checkpoints/ \
-  --payload statement.cose --entry-id <hex> \
+  --payload statement.cose \
   --in-place
 
 # a GRANT receipt, same chain source
 forestrie resolve-receipt \
   --receipt stale.cbor --checkpoint-chain ./checkpoints/ \
-  --committed-grant-file grant.cbor --entry-id <hex> \
+  --committed-grant-file grant.cbor \
   --in-place
 
 # from on-chain publishCheckpoint calldata; calldata carries no peak receipts,
@@ -357,7 +359,7 @@ forestrie resolve-receipt \
   --receipt stale.cbor \
   --rpc-url $RPC_URL --univocity <address> --log-id <id> \
   --checkpoint latest.sth --known-accumulator accumulator.cbor \
-  --committed-grant-file grant.cbor --entry-id <hex> \
+  --committed-grant-file grant.cbor \
   --out fresh.cbor
 ```
 
@@ -392,9 +394,9 @@ forestrie decode-receipt receipt.cbor
 ```
 
 ```
-COSE_Sign1 — tagged 18 (COSE_Sign1) — 304 bytes
-├─ protected: 1 (alg): -7 — ES256   4 (kid): 6c6c6c6c…
-├─ unprotected: inclusion proof — mmr index 5, path length 3
+COSE_Sign1 — tagged 18 (COSE_Sign1) — 314 bytes
+├─ protected: 1 (alg): -7 — ES256   4 (kid): 6c6c6c6c…   395 (vds): 3
+├─ unprotected: inclusion proof — mmr index 4, path length 3, ts-leaf-data 0x01 ‖ idtimestamp
 ├─ payload: detached — recomputed from the inclusion path at verify time
 └─ signature: 64 bytes
 ```
@@ -410,7 +412,7 @@ forestrie verify \
 verify: parse     ok      — receipt COSE decodes; genesis trust root loads (ES256)
 verify: signature ok      — checkpoint signature verifies under the genesis trust key
 verify: inclusion ok      — proof path recomputes the checkpoint peak
-verify: binding   ok      — leaf binds the grant commitment at the receipt idtimestamp
+verify: binding   ok      — leaf binds the grant's inner hash, at the receipt's ts-leaf-data
 PASS: receipt verified offline against the cached checkpoint
 ```
 

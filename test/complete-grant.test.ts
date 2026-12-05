@@ -3,7 +3,10 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { decodeCborDeterministic } from "@forestrie/encoding";
-import { verifyGrantReceiptOffline } from "@forestrie/receipt-verify";
+import {
+  decodeInclusionReceipt,
+  verifyGrantReceiptOffline,
+} from "@forestrie/receipt-verify";
 import type { CompleteGrantReport } from "../src/main/complete-grant.js";
 import {
   buildCompleteGrantFixture,
@@ -12,25 +15,28 @@ import {
 import { buildV2MassifBytes } from "./create-receipt-fixture.js";
 import { runCli } from "./support.js";
 
-const HEADER_RECEIPT = 396;
+const HEADER_RECEIPTS = 394;
 const HEADER_IDTIMESTAMP = -65537;
 
 let fx: CompleteGrantFixture;
 let dir: string;
 const file = (name: string) => path.join(dir, name);
 
-/** Pull the merged receipt (396) + idtimestamp (−65537) out of a completed grant. */
+/**
+ * Pull the merged receipt out of a completed grant: the one receipt in the
+ * array at 394 (ADR-0072 D5), and nothing at the retired -65537.
+ */
 function unpackCompletedGrant(b64: string): {
   receiptCbor: Uint8Array;
-  idtimestampBe8: Uint8Array;
+  unprotected: Map<number, unknown>;
 } {
   const arr = decodeCborDeterministic(
     new Uint8Array(Buffer.from(b64, "base64")),
   ) as unknown[];
   const unprot = arr[1] as Map<number, unknown>;
-  const receiptCbor = unprot.get(HEADER_RECEIPT) as Uint8Array;
-  const idtimestampBe8 = unprot.get(HEADER_IDTIMESTAMP) as Uint8Array;
-  return { receiptCbor, idtimestampBe8 };
+  const receipts = unprot.get(HEADER_RECEIPTS) as Uint8Array[];
+  expect(receipts).toHaveLength(1);
+  return { receiptCbor: receipts[0]!, unprotected: unprot };
 }
 
 beforeAll(async () => {
@@ -90,15 +96,16 @@ describe("forestrie complete-grant (FOR-344)", () => {
     ]);
     expect(result.exitCode).toBe(0);
     const report = JSON.parse(result.stdout) as CompleteGrantReport;
-    const { receiptCbor, idtimestampBe8 } = unpackCompletedGrant(report.grantB64!);
-    // The idtimestamp the CLI attached is exactly the sequenced one.
-    expect([...idtimestampBe8]).toEqual([...fx.idtimestampBe8]);
+    const { receiptCbor, unprotected } = unpackCompletedGrant(report.grantB64!);
+    expect(unprotected.has(HEADER_IDTIMESTAMP)).toBe(false);
+    // The idtimestamp is the receipt's ts-leaf-data, exactly the sequenced one.
+    const proof = decodeInclusionReceipt(receiptCbor).proofs[0]!;
+    expect([...proof.tsLeafData!]).toEqual([0x01, ...fx.idtimestampBe8]);
 
     const verdict = await verifyGrantReceiptOffline({
       genesisCbor: fx.genesisCbor,
       receiptCbor,
       grant: fx.grant,
-      idtimestampBe8,
     });
     expect(verdict.ok).toBe(true);
     expect(verdict.stage).toBe("binding");
@@ -122,8 +129,9 @@ describe("forestrie complete-grant (FOR-344)", () => {
     expect(written.length).toBeGreaterThan(0);
     // Same entry id lands in the human summary.
     expect(result.stdout).toContain(fx.entryIdHex);
-    const { idtimestampBe8 } = unpackCompletedGrant(written);
-    expect([...idtimestampBe8]).toEqual([...fx.idtimestampBe8]);
+    const { receiptCbor } = unpackCompletedGrant(written);
+    const proof = decodeInclusionReceipt(receiptCbor).proofs[0]!;
+    expect([...proof.tsLeafData!]).toEqual([0x01, ...fx.idtimestampBe8]);
   });
 
   test("--massif is required", () => {

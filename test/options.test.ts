@@ -441,10 +441,10 @@ describe("parseVerifyOptions (generic/payload)", () => {
       genesis: "g.cbor",
       receipt: "r.cbor",
       payload: "s.cose",
-      "entry-id": "abcd",
     });
     expect(options.payload).toBe("s.cose");
-    expect(options.entryId).toBe("abcd");
+    // The idtimestamp is the receipt's (ADR-0072 D1): no --entry-id option.
+    expect("entryId" in options).toBe(false);
     expect(options.anchor).toBe("offline");
   });
 });
@@ -457,14 +457,14 @@ describe("parseVerifyGrantOptions", () => {
     ).toThrow(/--committed-grant or --committed-grant-file/);
   });
 
-  test("committed-grant-file requires entry-id", () => {
-    expect(() =>
-      parseVerifyGrantOptions({
-        genesis: "g.cbor",
-        receipt: "r.cbor",
-        "committed-grant-file": "grant.cbor",
-      }),
-    ).toThrow(/--entry-id/);
+  test("committed-grant-file stands alone: the idtimestamp is the receipt's, not an --entry-id", () => {
+    const o = parseVerifyGrantOptions({
+      genesis: "g.cbor",
+      receipt: "r.cbor",
+      "committed-grant-file": "grant.cbor",
+    });
+    expect(o.committedGrantFile).toBe("grant.cbor");
+    expect("entryId" in o).toBe(false);
   });
 
   const base = {

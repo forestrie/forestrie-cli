@@ -64,20 +64,20 @@ export default defineForestrieCommand({
     "committed-grant-file": {
       type: "string",
       description:
-        "Committed grant CBOR file — recomputes the leaf value (freshen; needs --entry-id)",
+        "Committed grant CBOR file — recomputes the leaf value (freshen)",
       valueHint: "path",
     },
     payload: {
       type: "string",
       description:
-        "Registered statement payload — the leaf ContentHash (freshen statement receipts; alternative to --committed-grant, needs --entry-id)",
+        "Registered statement — its entry-digest is the leaf's content (freshen statement receipts; alternative to --committed-grant)",
       valueHint: "path",
     },
     // --- shared ---
     "entry-id": {
       type: "string",
       description:
-        "Permanent SCRAPI entry id (leaf addressing for tiles; idtimestamp for freshen), 32 hex chars",
+        "Permanent SCRAPI entry id (leaf addressing for tiles), 32 hex chars",
       valueHint: "hex",
     },
     out: {

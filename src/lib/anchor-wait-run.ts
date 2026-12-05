@@ -118,7 +118,9 @@ export async function anchorTargetFor(
       }
       return rootAnchorTarget(genesisCbor);
     }
-    const { grant } = decodeForestrieGrantCose(base64ToBytes(createGrantB64));
+    const { grant } = await decodeForestrieGrantCose(
+      base64ToBytes(createGrantB64),
+    );
     if (!hasCreateAndExtend(grant.grant)) {
       throw new Error(
         "the grant is not a create grant (GF_CREATE): pass the grant that created the log",

@@ -28,7 +28,7 @@ export default defineForestrieCommand({
     },
     idtimestamp: {
       type: "string",
-      description: "Leaf idtimestamp when the grant lacks one",
+      description: "Leaf idtimestamp when the massif leaf table lacks one",
       valueHint: "hex|path",
     },
     "out-b64": {

@@ -30,7 +30,7 @@ import {
  * https://github.com/forestrie/protocol/blob/main/spec/receipt-trust-model.md
  * Freshen recomputes the leaf value exactly as `verify` does, from `--payload`
  * (statement receipts) or the committed grant (`--committed-grant` /
- * `--committed-grant-file`) + `--entry-id`.
+ * `--committed-grant-file`).
  *
  * Multiple sources → error ("choose one source"); an under-specified source →
  * error naming what's missing. No implicit pick — every ambiguous invocation
@@ -61,7 +61,8 @@ export type CreateReceiptOptions = ForestrieCommonOptions & {
   /** Committed grant CBOR file (freshen leaf-value source, grant receipts). */
   committedGrantFile: string | undefined;
   /** Registered statement payload (freshen leaf-value source, statement
-   * receipts) — the leaf ContentHash is `SHA-256(payload)`, as in `verify`. */
+   * receipts) — the leaf commits its entry-digest, the data-hash (ADR-0072 D2),
+   * as in `verify`. */
   payload: string | undefined;
   /** Receipt output path (default: stdout). */
   out: string | undefined;
@@ -156,16 +157,6 @@ export function parseCreateReceiptOptions(
     if (!hasGrant && !hasPayload) {
       throw new Error(
         "freshen needs the leaf's content: --payload (statement) or --committed-grant/--committed-grant-file (grant)",
-      );
-    }
-    if (hasPayload && entryId === undefined) {
-      throw new Error(
-        "freshen from --payload needs the SCRAPI entry id (idtimestamp): --entry-id",
-      );
-    }
-    if (committedGrantFile !== undefined && entryId === undefined) {
-      throw new Error(
-        "freshen from a raw grant file needs the SCRAPI entry id (idtimestamp): --entry-id",
       );
     }
     const hasSth = checkpointChain !== undefined;

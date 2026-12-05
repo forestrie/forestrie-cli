@@ -20,7 +20,7 @@ export type CompleteGrantOptions = ForestrieCommonOptions & {
   checkpoint: string;
   /** Massif .log blob for local leaf/path recovery. */
   massif: string | undefined;
-  /** Leaf idtimestamp (hex or be8 file) when the grant lacks one. */
+  /** Leaf idtimestamp (hex or be8 file) when the massif leaf table lacks one. */
   idtimestamp: string | undefined;
   /** Completed grant base64 output path (default: stdout). */
   outB64: string | undefined;

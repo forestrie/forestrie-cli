@@ -3,8 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createCaptureOut } from "@forestrie/cli-kit/reporting";
-import { encodeGrantPayload } from "@forestrie/encoding";
-import { decodeCborUnwrapCose } from "@forestrie/encoding";
+import { encodeGrantPayload, readCoseSign1 } from "@forestrie/encoding";
 import { verifyGrantReceiptOffline } from "@forestrie/receipt-verify";
 import type {
   CreateReceiptChainErrorReport,
@@ -39,6 +38,15 @@ beforeAll(async () => {
   writeFileSync(file("massif.log"), fx.massifBytes);
   writeFileSync(file("massif-tampered.log"), tamperMassifSibling(fx.massifBytes));
   writeFileSync(file("checkpoint3.sth"), fx.checkpointSize3);
+  // Same nodes, but no leaf-table records: no idtimestamp to build ts-leaf-data from.
+  writeFileSync(
+    file("massif-no-leaf-table.log"),
+    buildV2MassifBytes({
+      massifHeight: 3,
+      massifIndex: 0,
+      logHashes: [fx.n0, fx.n1, fx.n2, fx.n3],
+    }),
+  );
   writeFileSync(file("checkpoint4.sth"), fx.checkpointSize4);
   writeFileSync(file("checkpoint-cert.sth"), fx.checkpointWithCert);
   // Checkpoint whose sealed size outruns the local massif blob (coverage
@@ -123,9 +131,43 @@ describe("create-receipt (checkpoint mode)", () => {
       genesisCbor: fx.genesisCbor,
       receiptCbor,
       grant: fx.leaf1.grant,
-      idtimestampBe8: fx.leaf1.idtimestampBe8,
     });
-    expect(verified).toEqual({ ok: true, stage: "binding" });
+    expect({ ok: verified.ok, stage: verified.stage }).toEqual({ ok: true, stage: "binding" });
+  });
+
+  test("the receipt's ts-leaf-data is the idtimestamp the massif leaf table records (ADR-0072 D1)", async () => {
+    const result = await createReceiptInProcess({
+      ...baseArgs(),
+      "mmr-index": "1",
+      json: true,
+    });
+    expect(result.exitCode).toBe(0);
+    const report = JSON.parse(result.stdout) as CreateReceiptReport;
+    const receiptCbor = new Uint8Array(
+      Buffer.from(report.receiptB64!, "base64"),
+    );
+    const verified = await verifyGrantReceiptOffline({
+      genesisCbor: fx.genesisCbor,
+      receiptCbor,
+      grant: fx.leaf1.grant,
+    });
+    // leaf1 sits at mmrIndex 1 with idtimestamp 0x0202020202020202; the
+    // verifier reads it from the receipt, nobody supplies it.
+    expect(verified.inclusion?.idtimestamp).toBe(0x0202020202020202n);
+    expect(verified.inclusion?.mmrIndex).toBe(1n);
+  });
+
+  test("a massif whose leaf table has no record for the leaf fails derive with leaf_record_missing", async () => {
+    const result = await createReceiptInProcess({
+      massif: file("massif-no-leaf-table.log"),
+      checkpoint: file("checkpoint3.sth"),
+      "mmr-index": "1",
+      json: true,
+    });
+    expect(result.exitCode).toBe(1);
+    const report = JSON.parse(result.stdout) as CreateReceiptErrorReport;
+    expect(report.stage).toBe("derive");
+    expect(report.reason).toBe("leaf_record_missing");
   });
 
   test("--entry-id addresses the leaf without any index lookup", async () => {
@@ -153,9 +195,8 @@ describe("create-receipt (checkpoint mode)", () => {
       genesisCbor: fx.genesisCbor,
       receiptCbor,
       grant: fx.leaf1.grant,
-      idtimestampBe8: fx.leaf1.idtimestampBe8,
     });
-    expect(verified).toEqual({ ok: true, stage: "binding" });
+    expect({ ok: verified.ok, stage: verified.stage }).toEqual({ ok: true, stage: "binding" });
   });
 
   test("--json report narrates massif, proof, peak and cert copy", async () => {
@@ -192,9 +233,8 @@ describe("create-receipt (checkpoint mode)", () => {
       genesisCbor: fx.genesisCbor,
       receiptCbor,
       grant: fx.leaf1.grant,
-      idtimestampBe8: fx.leaf1.idtimestampBe8,
     });
-    expect(verified).toEqual({ ok: true, stage: "binding" });
+    expect({ ok: verified.ok, stage: verified.stage }).toEqual({ ok: true, stage: "binding" });
   });
 
   test("copies the delegation cert (label 1000) when the checkpoint carries one", async () => {
@@ -218,7 +258,6 @@ describe("create-receipt (checkpoint mode)", () => {
       genesisCbor: fx.genesisCbor,
       receiptCbor,
       grant: fx.leaf1.grant,
-      idtimestampBe8: fx.leaf1.idtimestampBe8,
     });
     expect(verified).toEqual({
       ok: false,
@@ -250,9 +289,8 @@ describe("create-receipt (checkpoint mode)", () => {
       genesisCbor: fx.genesisCbor,
       receiptCbor,
       grant: fx.leaf2.grant,
-      idtimestampBe8: fx.leaf2.idtimestampBe8,
     });
-    expect(verified).toEqual({ ok: true, stage: "binding" });
+    expect({ ok: verified.ok, stage: verified.stage }).toEqual({ ok: true, stage: "binding" });
   });
 
   test("tampered massif content still derives, but fails verify at stage=signature", async () => {
@@ -273,7 +311,6 @@ describe("create-receipt (checkpoint mode)", () => {
       genesisCbor: fx.genesisCbor,
       receiptCbor,
       grant: fx.leaf1.grant,
-      idtimestampBe8: fx.leaf1.idtimestampBe8,
     });
     expect(verified.ok).toBe(false);
     expect(verified.stage).toBe("signature");
@@ -289,8 +326,7 @@ describe("create-receipt peak narration pins to the attached receipt (R1, plan-2
 
   /** Detached signature (COSE Sign1 element 3) of a receipt or peak receipt. */
   const sigOf = (cbor: Uint8Array): Uint8Array => {
-    const sign1 = decodeCborUnwrapCose(cbor) as unknown[];
-    return sign1[3] as Uint8Array;
+    return readCoseSign1(cbor).signature;
   };
 
   /**
@@ -315,11 +351,9 @@ describe("create-receipt peak narration pins to the attached receipt (R1, plan-2
     );
     // Cross-check against the crypto: the derived receipt carries the exact
     // signature of the -65931 entry at the reported peakIndex.
-    const peakReceipts = (decodeCborUnwrapCose(mp.checkpoint) as unknown[])[1] as Map<
-      number,
-      unknown
-    >;
-    const presigned = peakReceipts.get(-65931) as Uint8Array[];
+    const presigned = readCoseSign1(mp.checkpoint).unprotected.get(
+      -65931,
+    ) as Uint8Array[];
     const attached = presigned[derived.details.peakIndex]!;
     expect(Buffer.from(sigOf(derived.receiptCbor))).toEqual(
       Buffer.from(sigOf(attached)),

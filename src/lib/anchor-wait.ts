@@ -26,11 +26,7 @@
  * grant's own leaf, so a wrong receipt can only fail to match.
  */
 import { base64ToBytes } from "@forestrie/grant-builder";
-import {
-  coseUnprotectedToMap,
-  decodeCborDeterministic,
-  grantDataToBytes,
-} from "@forestrie/encoding";
+import { decodeCborDeterministic, grantDataToBytes } from "@forestrie/encoding";
 import {
   FOREST_GENESIS_LABEL_BOOTSTRAP_KEY,
   FOREST_GENESIS_LABEL_GENESIS_ALG,
@@ -41,14 +37,12 @@ import {
 import { bytesEqual } from "./bytes.js";
 import { REQUEST_TIMEOUT_MS } from "./timed-fetch.js";
 import {
+  assertZeroHighHalf,
   classifyUnanchoredPeak,
   receiptLeafIndex,
   recomputeReceiptPeak,
   type OnChainLogState,
 } from "./verify-anchored.js";
-
-const HEADER_RECEIPT = 396;
-const HEADER_IDTIMESTAMP = -65537;
 
 /** A child log, identified by its completed create grant. */
 export type ChildAnchorTarget = {
@@ -61,9 +55,11 @@ export type ChildAnchorTarget = {
   leafMmrIndex: bigint;
   /** The root key the grant names for the child (64 or 20 bytes). */
   grantData: Uint8Array;
-  /** The leaf, `SHA-256(idtimestamp ‖ grant commitment)`, in parts. */
-  idtimestampBe8: Uint8Array;
-  inner: Uint8Array;
+  /**
+   * The grant's entry-digest: the inner hash of its fields (ADR-0072 D3).
+   * The leaf commits it with the receipt's ts-leaf-data and the node index.
+   */
+  entryDigest: Uint8Array;
   /**
    * The accumulator peak the grant's receipt reaches from the leaf.
    * Computed from bytes alone, so no key is involved and a tampered path
@@ -136,49 +132,38 @@ export type AnchorWaitResult = {
 
 /**
  * Read a completed create grant (as `register-grant` and `create-log`
- * write it) into a child target. Throws when it carries no receipt or
- * idtimestamp, which only a completed grant has.
+ * write it) into a child target. Throws when it carries no receipt, which
+ * only a completed grant has, or more than one (ADR-0073). The idtimestamp
+ * is the receipt's ts-leaf-data (D1).
  */
 export async function childAnchorTarget(
   completedGrantB64: string,
 ): Promise<ChildAnchorTarget> {
   const bytes = base64ToBytes(completedGrantB64);
-  const { grant } = decodeForestrieGrantCose(bytes);
-  const sign1 = decodeCborDeterministic(bytes) as unknown[];
-  const unprotected = coseUnprotectedToMap(sign1[1]);
-  const receiptCbor = unprotected.get(HEADER_RECEIPT);
-  const idtimestampBe8 = unprotected.get(HEADER_IDTIMESTAMP);
-  if (!(receiptCbor instanceof Uint8Array) || receiptCbor.length === 0) {
+  const { grant, receipts } = await decodeForestrieGrantCose(bytes);
+  if (receipts.length === 0) {
     throw new Error(
-      "the grant carries no receipt (header 396): pass the completed grant create-log wrote",
+      "the grant carries no receipt (header 394): pass the completed grant create-log wrote",
     );
   }
-  if (!(idtimestampBe8 instanceof Uint8Array) || idtimestampBe8.length !== 8) {
+  if (receipts.length !== 1) {
     throw new Error(
-      "the grant carries no idtimestamp (header -65537): pass the completed grant create-log wrote",
+      `the grant carries ${receipts.length} receipts at header 394; a grant carries exactly one (receipt_count)`,
     );
   }
-  const receipt = new Uint8Array(receiptCbor);
-  const leaf = {
-    idtimestampBe8: new Uint8Array(idtimestampBe8),
-    inner: await grantCommitmentHashFromGrant(grant),
-  };
-  const { peak, inclusionOk } = await recomputeReceiptPeak({
+  const receipt = new Uint8Array(receipts[0]!);
+  const entryDigest = await grantCommitmentHashFromGrant(grant);
+  const { peak } = await recomputeReceiptPeak({
     receiptCbor: receipt,
-    ...leaf,
+    entryDigest,
   });
-  if (!inclusionOk) {
-    throw new Error(
-      "the grant's receipt does not include its leaf: its inclusion path does not reach the peak it carries",
-    );
-  }
   return {
     kind: "child",
     logId: uuidOf(grant.logId),
     ownerLogId: uuidOf(grant.ownerLogId),
     leafMmrIndex: receiptLeafIndex(receipt),
     grantData: new Uint8Array(grantDataToBytes(grant.grantData)),
-    ...leaf,
+    entryDigest,
     peak,
   };
 }
@@ -328,11 +313,10 @@ async function refreshPeak(
     if (receiptLeafIndex(receiptCbor) !== target.leafMmrIndex) {
       throw new Error("it is for another leaf");
     }
-    const recomputed = await recomputeReceiptPeak({ receiptCbor, ...target });
-    if (!recomputed.inclusionOk) {
-      throw new Error("its path does not reach its peak from the grant's leaf");
-    }
-    peak = recomputed.peak;
+    ({ peak } = await recomputeReceiptPeak({
+      receiptCbor,
+      entryDigest: target.entryDigest,
+    }));
   } catch (err) {
     return `the refreshed receipt does not include the create grant: ${err instanceof Error ? err.message : String(err)}`;
   }
@@ -470,6 +454,7 @@ function initializedAnswer(
 }
 
 function uuidOf(bytes: Uint8Array): string {
+  assertZeroHighHalf(bytes, "a log id");
   const h = Buffer.from(bytes.slice(-16)).toString("hex");
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }

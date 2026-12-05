@@ -267,7 +267,6 @@ export async function runRegisterGrant(
     const completedB64 = completeGrantBase64(
       built.grantBase64,
       result.receipt,
-      result.entryIdHex,
     );
     await reportCompletedGrant(out, options, built, result, completedB64);
   } catch (err) {

@@ -11,7 +11,7 @@ import {
   requiresChildPayment,
 } from "@forestrie/grant-builder";
 import {
-  coseUnprotectedToMap,
+  intKeyedMap,
   decodeCoseSign1,
   verifyCoseSign1WithParsedKey,
 } from "@forestrie/encoding";
@@ -19,7 +19,10 @@ import {
   RegisterGrantBuildError,
   buildCreateLogGrant,
 } from "../src/lib/create-log-build.js";
-import { decodeForestrieGrantCose } from "@forestrie/receipt-verify";
+import {
+  decodeForestrieGrantCose,
+  grantCommitmentHashFromGrant,
+} from "@forestrie/receipt-verify";
 import type { AnchorChain } from "../src/lib/anchor-wait.js";
 import type { OnChainLogState } from "../src/lib/verify-anchored.js";
 import { es256PublicKeyXyFromPem } from "../src/lib/register-grant-build.js";
@@ -60,7 +63,7 @@ const BASE = "https://scrapi.example";
 const STATUS_PATH = `/logs/boot/${BOOT_LOG}/grants/${"ab".repeat(32)}`;
 const RECEIPT_PATH = `/logs/boot/${BOOT_LOG}/14/entries/${ENTRY_ID}/receipt`;
 
-const HEADER_RECEIPT = 396;
+const HEADER_RECEIPTS = 394;
 
 function hex(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("hex");
@@ -74,6 +77,24 @@ function xyKey(pem: string): { x: Uint8Array; y: Uint8Array; curve: "P-256" } {
 // --- create-log grant construction --------------------------------------
 
 describe("buildCreateLogGrant", () => {
+  test("signs the inner hash of the packed fields, and writes no -65537 (ADR-0072 D3, D5)", async () => {
+    const built = buildCreateLogGrant({
+      newLog: BOOT_LOG,
+      ownerLog: BOOT_LOG,
+      signWithPem: OWNER_PRIV_PEM,
+      signerPem: undefined,
+      selfReferential: true,
+      authLog: false,
+    });
+    const wire = base64ToBytes(built.grantBase64);
+    const { grant } = await decodeForestrieGrantCose(wire);
+    const decoded = decodeCoseSign1(wire)!;
+    expect(hex(decoded.payloadBstr)).toBe(
+      hex(await grantCommitmentHashFromGrant(grant)),
+    );
+    expect(intKeyedMap(decoded.unprotected, "skip").has(-65537)).toBe(false);
+  });
+
   test("self-referential root grant: auth-shaped (0x03 + GF_AUTH_LOG), grantData == envelope signer", () => {
     const built = buildCreateLogGrant({
       newLog: BOOT_LOG,
@@ -308,8 +329,14 @@ describe("runCreateLog (main)", () => {
     expect(report["entryId"]).toBe(ENTRY_ID);
     // Completed grant still verifies against the granting authority key.
     const completed = base64ToBytes(String(report["grantB64"]));
-    const unprotected = coseUnprotectedToMap(decodeCoseSign1(completed)!.unprotected);
-    expect(hex(unprotected.get(HEADER_RECEIPT) as Uint8Array)).toBe(hex(RECEIPT));
+    const unprotected = intKeyedMap(
+      decodeCoseSign1(completed)!.unprotected,
+      "skip",
+    );
+    // ADR-0072 D5: the one receipt rides in the array at 394; -65537 is retired.
+    const receipts = unprotected.get(HEADER_RECEIPTS) as Uint8Array[];
+    expect(receipts.map(hex)).toEqual([hex(RECEIPT)]);
+    expect(unprotected.has(-65537)).toBe(false);
     expect(await verifyCoseSign1WithParsedKey(completed, xyKey(OWNER_PRIV_PEM))).toBe(
       true,
     );
@@ -449,7 +476,7 @@ describe("runCreateLog --wait-anchored", () => {
       if (init?.method === "POST" && url.pathname === `/register/${BOOT_LOG}/grants`) {
         posts++;
         const auth = new Headers(init.headers).get("Authorization") ?? "";
-        const { grant } = decodeForestrieGrantCose(
+        const { grant } = await decodeForestrieGrantCose(
           base64ToBytes(auth.replace(/^Forestrie-Grant /, "")),
         );
         receipt = receiptForLeaf(

@@ -17,7 +17,7 @@ import {
   entryIdHexFor,
   generateP256KeyPair,
   grantWithData,
-  univocityLeafHash,
+  leafAt,
 } from "./verify-fixture.js";
 import {
   buildV2CheckpointBytes,
@@ -30,7 +30,7 @@ export type CompleteGrantFixture = {
   genesisCbor: Uint8Array;
   massifBytes: Uint8Array;
   checkpointBytes: Uint8Array;
-  /** Uncompleted grant statement (no receipt / idtimestamp yet), base64. */
+  /** Uncompleted grant statement (no receipt yet), base64. */
   grantB64: string;
   grant: Grant;
   /** Sequenced idtimestamp the massif index records for the grant leaf. */
@@ -43,11 +43,12 @@ export type CompleteGrantFixture = {
 async function leaf(
   grantData: Uint8Array,
   idFill: number,
+  mmrIndex: bigint,
 ): Promise<{ grant: Grant; inner: Uint8Array; id: Uint8Array; hash: Uint8Array }> {
   const grant = grantWithData(FIXTURE_LOG_ID, grantData);
   const inner = await grantCommitmentHashFromGrant(grant);
   const id = new Uint8Array(8).fill(idFill);
-  const hash = await univocityLeafHash(id, inner);
+  const hash = await leafAt(mmrIndex, id, inner);
   return { grant, inner, id, hash };
 }
 
@@ -59,9 +60,9 @@ export async function buildCompleteGrantFixture(): Promise<CompleteGrantFixture>
   const bootstrapKey = rootRaw.slice(1); // x||y (64 bytes)
 
   // leaf 0 is the grant under test; leaves 1,2 are fillers.
-  const l0 = await leaf(new Uint8Array(64).fill(0x77), 0x01);
-  const l1 = await leaf(new Uint8Array(64).fill(0xaa), 0x02);
-  const l2 = await leaf(new Uint8Array(64).fill(0xbb), 0x03);
+  const l0 = await leaf(new Uint8Array(64).fill(0x77), 0x01, 0n);
+  const l1 = await leaf(new Uint8Array(64).fill(0xaa), 0x02, 1n);
+  const l2 = await leaf(new Uint8Array(64).fill(0xbb), 0x03, 3n);
 
   const n0 = l0.hash;
   const n1 = l1.hash;
@@ -87,10 +88,10 @@ export async function buildCompleteGrantFixture(): Promise<CompleteGrantFixture>
     ],
   });
 
-  // The UNcompleted grant carries no idtimestamp (zeros = absent); complete-grant
-  // recovers it from the massif leaf key.
+  // The UNcompleted grant carries no receipt; complete-grant recovers the
+  // idtimestamp from the massif leaf key.
   const grantPayloadCbor = encodeGrantPayload(l0.grant);
-  const grantCose = await buildGrantCose(grantPayloadCbor, new Uint8Array(8));
+  const grantCose = await buildGrantCose(grantPayloadCbor, l0.grant);
 
   return {
     genesisCbor: buildGenesisCbor(bootstrapKey),

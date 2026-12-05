@@ -11,8 +11,8 @@ import {
   hasExtendCapability,
 } from "@forestrie/grant-builder";
 import {
-  coseUnprotectedToMap,
   decodeCoseSign1,
+  intKeyedMap,
   decodeGrantPayload,
   grantDataToBytes,
   verifyCoseSign1WithParsedKey,
@@ -22,13 +22,14 @@ import {
   encodeCborDeterministic,
 } from "@forestrie/encoding";
 import {
+  decodeForestrieGrantCose,
+  grantCommitmentHashFromGrant,
+} from "@forestrie/receipt-verify";
+import {
   buildGrantStatement,
   es256PublicKeyXyFromPem,
 } from "../src/lib/register-grant-build.js";
-import {
-  completeGrantBase64,
-  entryIdHexToIdtimestampBe8,
-} from "../src/lib/register-grant-complete.js";
+import { completeGrantBase64 } from "../src/lib/register-grant-complete.js";
 import {
   RegisterFlowError,
   runRegisterGrantFlow,
@@ -74,7 +75,7 @@ const BOOT_LOG = "00000000-0000-0000-0000-000000000000";
 
 /**
  * Golden canonical grant v0 payload CBOR (encoding
- * `encodeGrantPayloadV0Canonical`) for the WRITER grant
+ * `encodeGrantPayload`) for the WRITER grant
  * `{logId: DATA_LOG, ownerLogId: OWNER_LOG, dataLogExtendFlags,
  * maxHeight: 0, minGrowth: 0, grantData: SIGNER_XY}`. Structure
  * hand-verified: map(6), keys 1/2 = 32-byte padded log ids, key 3 =
@@ -89,7 +90,7 @@ const GOLDEN_DATA_GRANT_PAYLOAD_HEX =
   "0348000000020000000204000500065840" +
   SIGNER_XY_HEX;
 
-const HEADER_RECEIPT = 396;
+const HEADER_RECEIPTS = 394;
 const HEADER_IDTIMESTAMP = -65537;
 const HEADER_FORESTRIE_GRANT_V0 = -65538;
 
@@ -143,11 +144,37 @@ describe("buildGrantStatement (writer-only)", () => {
     // The embedded grant v0 CBOR round-trips with ONE signer committed.
     const decoded = decodeCoseSign1(wire);
     expect(decoded).not.toBeNull();
-    const unprotected = coseUnprotectedToMap(decoded!.unprotected);
+    const unprotected = intKeyedMap(decoded!.unprotected, "skip");
     const embedded = unprotected.get(HEADER_FORESTRIE_GRANT_V0) as Uint8Array;
     expect(hex(embedded)).toBe(hex(built.grantPayloadBytes));
     const grant = decodeGrantPayload(embedded);
     expect(hex(grantDataToBytes(grant.grantData))).toBe(SIGNER_XY_HEX);
+  });
+
+  test("signs the inner hash of the packed fields, not SHA-256 of the grant CBOR (ADR-0072 D3)", async () => {
+    const built = buildGrantStatement({
+      targetLog: DATA_LOG,
+      ownerLog: OWNER_LOG,
+      signWithPem: OWNER_PRIV_PEM,
+      signerPem: SIGNER_PRIV_PEM,
+    });
+    const wire = base64ToBytes(built.grantBase64);
+    const signedPayload = decodeCoseSign1(wire)!.payloadBstr;
+    const { grant, receipts } = await decodeForestrieGrantCose(wire);
+    // The signed payload is the grant's entry-digest: the very leaf input
+    // the verifier recomputes from the fields.
+    expect(hex(signedPayload)).toBe(
+      hex(await grantCommitmentHashFromGrant(grant)),
+    );
+    expect(receipts).toEqual([]);
+    // A grant signed over SHA-256 of its CBOR (the -00 shape) matches no leaf.
+    const legacy = new Uint8Array(
+      await crypto.subtle.digest(
+        "SHA-256",
+        new Uint8Array(built.grantPayloadBytes),
+      ),
+    );
+    expect(hex(signedPayload)).not.toBe(hex(legacy));
   });
 
   test("non-P-256 signer key is rejected", () => {
@@ -191,30 +218,26 @@ const ENTRY_ID = "0123456789abcdef0123456789abcdef";
 const RECEIPT = Uint8Array.from([0xd2, 0x84, 0x40, 0xa0, 0x58, 0x20, 7]);
 
 describe("completeGrantBase64", () => {
-  test("entryIdHexToIdtimestampBe8 takes the first 8 bytes big-endian", () => {
-    expect(hex(entryIdHexToIdtimestampBe8(ENTRY_ID))).toBe("0123456789abcdef");
-    expect(() => entryIdHexToIdtimestampBe8("abc")).toThrow(/32 hex/);
-  });
-
-  test("attaches receipt + idtimestamp to unprotected without touching the signature", async () => {
+  test("attaches the receipt, in an array at 394, without touching the signature", async () => {
     const built = buildGrantStatement({
       targetLog: DATA_LOG,
       ownerLog: OWNER_LOG,
       signWithPem: OWNER_PRIV_PEM,
       signerPem: SIGNER_PRIV_PEM,
     });
-    const completedB64 = completeGrantBase64(built.grantBase64, RECEIPT, ENTRY_ID);
+    const completedB64 = completeGrantBase64(built.grantBase64, RECEIPT);
     const completed = base64ToBytes(completedB64);
     const before = decodeCoseSign1(base64ToBytes(built.grantBase64))!;
     const after = decodeCoseSign1(completed)!;
     expect(hex(after.protectedBstr)).toBe(hex(before.protectedBstr));
     expect(hex(after.payloadBstr)).toBe(hex(before.payloadBstr));
     expect(hex(after.signature)).toBe(hex(before.signature));
-    const unprotected = coseUnprotectedToMap(after.unprotected);
-    expect(hex(unprotected.get(HEADER_RECEIPT) as Uint8Array)).toBe(hex(RECEIPT));
-    expect(hex(unprotected.get(HEADER_IDTIMESTAMP) as Uint8Array)).toBe(
-      "0123456789abcdef",
-    );
+    const unprotected = intKeyedMap(after.unprotected, "skip");
+    expect(
+      (unprotected.get(HEADER_RECEIPTS) as Uint8Array[]).map(hex),
+    ).toEqual([hex(RECEIPT)]);
+    // -65537 is retired (D5): the receipt's ts-leaf-data carries the idtimestamp.
+    expect(unprotected.has(HEADER_IDTIMESTAMP)).toBe(false);
     expect(
       hex(unprotected.get(HEADER_FORESTRIE_GRANT_V0) as Uint8Array),
     ).toBe(hex(built.grantPayloadBytes));
@@ -877,14 +900,17 @@ describe("runRegisterGrant (main)", () => {
     expect(report["dataLog"]).toBe(DATA_LOG);
     expect(report["grantDataHex"]).toBe(SIGNER_XY_HEX);
     expect(report["receiptBytes"]).toBe(RECEIPT.length);
-    // The emitted grant is COMPLETED: receipt + idtimestamp attached, and
+    // The emitted grant is COMPLETED: receipt attached, and
     // it still verifies against the granting authority key.
     const completed = base64ToBytes(String(report["grantB64"]));
-    const unprotected = coseUnprotectedToMap(decodeCoseSign1(completed)!.unprotected);
-    expect(hex(unprotected.get(HEADER_RECEIPT) as Uint8Array)).toBe(hex(RECEIPT));
-    expect(hex(unprotected.get(HEADER_IDTIMESTAMP) as Uint8Array)).toBe(
-      "0123456789abcdef",
+    const unprotected = intKeyedMap(
+      decodeCoseSign1(completed)!.unprotected,
+      "skip",
     );
+    expect(
+      (unprotected.get(HEADER_RECEIPTS) as Uint8Array[]).map(hex),
+    ).toEqual([hex(RECEIPT)]);
+    expect(unprotected.has(HEADER_IDTIMESTAMP)).toBe(false);
     expect(
       await verifyCoseSign1WithParsedKey(completed, xyKey(OWNER_PRIV_PEM)),
     ).toBe(true);
@@ -906,10 +932,13 @@ describe("runRegisterGrant (main)", () => {
     expect(report["outB64"]).toBe(outPath);
     expect(report["grantB64"]).toBeUndefined();
     const written = await Bun.file(outPath).text();
-    const unprotected = coseUnprotectedToMap(
+    const unprotected = intKeyedMap(
       decodeCoseSign1(base64ToBytes(written))!.unprotected,
+      "skip",
     );
-    expect(hex(unprotected.get(HEADER_RECEIPT) as Uint8Array)).toBe(hex(RECEIPT));
+    expect(
+      (unprotected.get(HEADER_RECEIPTS) as Uint8Array[]).map(hex),
+    ).toEqual([hex(RECEIPT)]);
   });
 
   test("missing key file is a structured key_read_failed error", async () => {

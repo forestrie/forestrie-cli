@@ -13,6 +13,7 @@ import {
 } from "@forestrie/encoding";
 import {
   grantCommitmentHashFromGrant,
+  statementEntryDigest,
   verifyGrantReceiptOffline,
   type Grant,
 } from "@forestrie/receipt-verify";
@@ -35,7 +36,8 @@ import {
   entryIdHexFor,
   generateP256KeyPair,
   grantWithData,
-  univocityLeafHash,
+  buildStatement,
+  leafAt,
 } from "./verify-fixture.js";
 import {
   positionCommittedInteriorHash,
@@ -62,7 +64,7 @@ import {
  * pre-signed peak receipts at label -65931. (Freshen does not use the
  * checkpoint's own outer signature, so it stays a zero-length placeholder.)
  */
-/** Leaf ContentHash for a grant, as freshen's `inner` (grant path). */
+/** A grant's entry-digest, as freshen's `entryDigest` (grant path). */
 const innerOf = (g: Grant): Promise<Uint8Array> => grantCommitmentHashFromGrant(g);
 
 function buildSth(opts: {
@@ -108,8 +110,7 @@ describe("resolve-receipt freshen via .sth chain (FOR-418)", () => {
     });
     const result = await freshenFromSthChain({
       oldReceiptBytes: fx.receiptCbor,
-      inner: await innerOf(fx.grant),
-      idtimestampBe8: fx.idtimestampBe8,
+      entryDigest: await innerOf(fx.grant),
       checkpoints: [head],
       sourceRefs: ["head.sth"],
     });
@@ -121,9 +122,8 @@ describe("resolve-receipt freshen via .sth chain (FOR-418)", () => {
       genesisCbor: fx.genesisCbor,
       receiptCbor: result.receiptCbor,
       grant: fx.grant,
-      idtimestampBe8: fx.idtimestampBe8,
     });
-    expect(verified).toEqual({ ok: true, stage: "binding" });
+    expect({ ok: verified.ok, stage: verified.stage }).toEqual({ ok: true, stage: "binding" });
   });
 
   test("freshens a stale receipt over a genesis-rooted 0 -> 3 -> 7 chain and it verifies", async () => {
@@ -139,8 +139,7 @@ describe("resolve-receipt freshen via .sth chain (FOR-418)", () => {
 
     const result = await freshenFromSthChain({
       oldReceiptBytes: fx.receiptCbor,
-      inner: await innerOf(fx.grant),
-      idtimestampBe8: fx.idtimestampBe8,
+      entryDigest: await innerOf(fx.grant),
       checkpoints: [sth0, sth1],
       sourceRefs: ["0000.sth", "0001.sth"],
     });
@@ -154,9 +153,8 @@ describe("resolve-receipt freshen via .sth chain (FOR-418)", () => {
       genesisCbor: fx.genesisCbor,
       receiptCbor: result.receiptCbor,
       grant: fx.grant,
-      idtimestampBe8: fx.idtimestampBe8,
     });
-    expect(verified).toEqual({ ok: true, stage: "binding" });
+    expect({ ok: verified.ok, stage: verified.stage }).toEqual({ ok: true, stage: "binding" });
   });
 
   test("fails closed when the grant does not match the receipt's leaf", async () => {
@@ -174,8 +172,7 @@ describe("resolve-receipt freshen via .sth chain (FOR-418)", () => {
     await expect(
       freshenFromSthChain({
         oldReceiptBytes: fx.receiptCbor,
-        inner: await innerOf(wrongGrant),
-        idtimestampBe8: fx.idtimestampBe8,
+        entryDigest: await innerOf(wrongGrant),
         checkpoints: [sth0, sth1],
       }),
     ).rejects.toThrow(/does not recompute the latest accumulator peak/);
@@ -322,8 +319,7 @@ describe("resolve-receipt freshen via calldata (FOR-418)", () => {
 
     const result = await freshenFromCalldataChain({
       oldReceiptBytes: fx.receiptCbor,
-      inner: await innerOf(fx.grant),
-      idtimestampBe8: fx.idtimestampBe8,
+      entryDigest: await innerOf(fx.grant),
       univocity: "0x" + "ab".repeat(20),
       logId: "660e8400-e29b-41d4-a716-446655440001",
       rpcUrl: "http://rpc.mock",
@@ -343,9 +339,8 @@ describe("resolve-receipt freshen via calldata (FOR-418)", () => {
       genesisCbor: fx.genesisCbor,
       receiptCbor: result.receiptCbor,
       grant: fx.grant,
-      idtimestampBe8: fx.idtimestampBe8,
     });
-    expect(verified).toEqual({ ok: true, stage: "binding" });
+    expect({ ok: verified.ok, stage: verified.stage }).toEqual({ ok: true, stage: "binding" });
   });
 
   test("fails closed when --checkpoint size disagrees with the calldata chain", async () => {
@@ -365,8 +360,7 @@ describe("resolve-receipt freshen via calldata (FOR-418)", () => {
     await expect(
       freshenFromCalldataChain({
         oldReceiptBytes: fx.receiptCbor,
-        inner: await innerOf(fx.grant),
-        idtimestampBe8: fx.idtimestampBe8,
+        entryDigest: await innerOf(fx.grant),
         univocity: "0x" + "ab".repeat(20),
         logId: "660e8400-e29b-41d4-a716-446655440001",
         rpcUrl: "http://rpc.mock",
@@ -412,10 +406,14 @@ describe("resolve-receipt freshen source dispatch (D3)", () => {
     ).toThrow(/choose one leaf source/);
   });
 
-  test("--payload without --entry-id errors", () => {
-    expect(() =>
-      parse({ receipt: "r.cbor", "checkpoint-chain": "chain/", payload: "stmt.cose" }),
-    ).toThrow(/--payload needs the SCRAPI entry id/);
+  test("--payload needs no --entry-id: the idtimestamp is the receipt's (D1)", () => {
+    const o = parse({
+      receipt: "r.cbor",
+      "checkpoint-chain": "chain/",
+      payload: "stmt.cose",
+    });
+    expect(o.anchor).toBe("freshen-sth");
+    expect(o.entryId).toBeUndefined();
   });
 
   test("--payload + --checkpoint-chain resolves to freshen-sth", () => {
@@ -534,8 +532,7 @@ describe("resolve-receipt freshen --known-accumulator (C1)", () => {
     const { fx, checkpoints } = await sthSetup();
     const result = await freshenFromSthChain({
       oldReceiptBytes: fx.receiptCbor,
-      inner: await innerOf(fx.grant),
-      idtimestampBe8: fx.idtimestampBe8,
+      entryDigest: await innerOf(fx.grant),
       checkpoints,
       knownAccumulator: snap(7n, [fx.peak7]),
     });
@@ -547,8 +544,7 @@ describe("resolve-receipt freshen --known-accumulator (C1)", () => {
     await expect(
       freshenFromSthChain({
         oldReceiptBytes: fx.receiptCbor,
-        inner: await innerOf(fx.grant),
-        idtimestampBe8: fx.idtimestampBe8,
+        entryDigest: await innerOf(fx.grant),
         checkpoints,
         knownAccumulator: snap(7n, [new Uint8Array(32).fill(0x99)]),
       }),
@@ -560,8 +556,7 @@ describe("resolve-receipt freshen --known-accumulator (C1)", () => {
     await expect(
       freshenFromSthChain({
         oldReceiptBytes: fx.receiptCbor,
-        inner: await innerOf(fx.grant),
-        idtimestampBe8: fx.idtimestampBe8,
+        entryDigest: await innerOf(fx.grant),
         checkpoints,
         knownAccumulator: snap(3n, [fx.peak]),
       }),
@@ -600,9 +595,8 @@ describe("resolve-receipt freshen --in-place (FOR-418)", () => {
       genesisCbor: fx.genesisCbor,
       receiptCbor: rewritten,
       grant: fx.grant,
-      idtimestampBe8: fx.idtimestampBe8,
     });
-    expect(verified).toEqual({ ok: true, stage: "binding" });
+    expect({ ok: verified.ok, stage: verified.stage }).toEqual({ ok: true, stage: "binding" });
   });
 });
 
@@ -664,8 +658,6 @@ describe("resolve-receipt freshen | verify (CLI end-to-end, FOR-418)", () => {
       fresh,
       "--committed-grant-file",
       grant,
-      "--entry-id",
-      fx.entryIdHex,
     ]);
     expect(verified.exitCode).toBe(0);
     expect(verified.stdout).toContain("PASS");
@@ -703,14 +695,14 @@ describe("resolve-receipt freshen | verify (CLI end-to-end, FOR-418)", () => {
     );
     const genesisCbor = buildGenesisCbor(rootRaw.slice(1));
     const idt = new Uint8Array(8).fill(0x02);
-    const inner = new Uint8Array(
-      await crypto.subtle.digest("SHA-256", new Uint8Array(payloadBytes)),
-    );
-    const n0 = await univocityLeafHash(
+    const statementBytes = buildStatement(payloadBytes);
+    const entryDigest = await statementEntryDigest(statementBytes);
+    const n0 = await leafAt(
+      0n,
       new Uint8Array(8).fill(0x01),
       new Uint8Array(32).fill(0xaa),
     );
-    const n1 = await univocityLeafHash(idt, inner); // the statement leaf (idx 1)
+    const n1 = await leafAt(1n, idt, entryDigest); // the statement leaf (idx 1)
     const n3 = new Uint8Array(32).fill(0xbb);
     const n4 = new Uint8Array(32).fill(0xcc);
     const n2 = await positionCommittedInteriorHash(3n, n0, n1);
@@ -720,6 +712,7 @@ describe("resolve-receipt freshen | verify (CLI end-to-end, FOR-418)", () => {
       signer: rootKeyPair,
       peak: n2,
       proof: { path: [n0], mmrIndex: 1n },
+      idtimestampBe8: idt,
     });
 
     const dir = mkdtempSync(path.join(tmpdir(), "forestrie-freshen-stmt-"));
@@ -729,7 +722,7 @@ describe("resolve-receipt freshen | verify (CLI end-to-end, FOR-418)", () => {
     const payloadPath = path.join(dir, "stmt.bin");
     const genesisPath = path.join(dir, "genesis.cbor");
     writeFileSync(stalePath, stale);
-    writeFileSync(payloadPath, payloadBytes);
+    writeFileSync(payloadPath, statementBytes);
     writeFileSync(genesisPath, genesisCbor);
     writeFileSync(
       path.join(chain, "0000000000000000.sth"),
@@ -829,8 +822,6 @@ describe("resolve-receipt freshen | verify (CLI end-to-end, FOR-418)", () => {
       fresh,
       "--committed-grant-file",
       grant,
-      "--entry-id",
-      fx.entryIdHex,
     ]);
     expect(verified.exitCode).toBe(0);
     expect(verified.stdout).toContain("PASS");

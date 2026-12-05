@@ -30,7 +30,7 @@ import {
   withChildPaymentRequired,
 } from "@forestrie/grant-builder";
 import {
-  encodeGrantPayloadV0Canonical,
+  encodeGrantPayload,
   uuidToBytes,
   type Grant,
 } from "@forestrie/encoding";
@@ -79,7 +79,7 @@ export type BuiltCreateLogGrant = {
 
 /**
  * Build and sign the create-log grant transparent statement: canonical grant
- * v0 CBOR (`encodeGrantPayloadV0Canonical`) with `GF_CREATE|GF_EXTEND` flags,
+ * v0 CBOR (`encodeGrantPayload`) with `GF_CREATE|GF_EXTEND` flags,
  * signed via the Custodian ES256 PEM profile (`signGrantPayloadWithEs256Pem`),
  * returned as `Authorization: Forestrie-Grant` base64.
  */
@@ -148,7 +148,7 @@ export function buildCreateLogGrant(
     minGrowth: 0,
     grantData,
   };
-  const grantPayloadBytes = encodeGrantPayloadV0Canonical(grant);
+  const grantPayloadBytes = encodeGrantPayload(grant);
   let sign1: Uint8Array;
   try {
     sign1 = signGrantPayloadWithEs256Pem(grantPayloadBytes, params.signWithPem);

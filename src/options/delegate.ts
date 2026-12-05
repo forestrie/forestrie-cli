@@ -1,5 +1,5 @@
 import type { LooseParsedArgs } from "@forestrie/cli-kit";
-import { UINT64_MAX } from "@forestrie/delegation-cose";
+import { UINT64_MAX } from "@forestrie/encoding";
 import {
   optionalStringOption,
   parseForestrieCommonOptions,

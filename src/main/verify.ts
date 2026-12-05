@@ -7,6 +7,7 @@ import {
   grantCommitmentHashFromGrant,
   type Ks256Attestation,
   type RootVerifyKey,
+  statementEntryDigest,
   selectKs256Attestation,
   verifyGrantReceiptOffline,
   verifyGrantReceiptOfflineWithKeys,
@@ -122,8 +123,7 @@ async function checkSnapshotAnchor(
   const direct = await checkReceiptAnchoredToSnapshot({
     snapshot,
     receiptCbor,
-    idtimestampBe8: anchorLeaf.idtimestampBe8,
-    inner: await anchorLeaf.inner(),
+    entryDigest: await anchorLeaf.entryDigest(),
     recomputedPeak,
     massifBytes,
   });
@@ -196,8 +196,7 @@ async function checkCheckpointChainAnchor(
   const { checkpoints, files } = loadCheckpointChainFiles(ctx.checkpointChain!);
   const outcome = await verifyReceiptAgainstCheckpointChain({
     receiptCbor,
-    idtimestampBe8: anchorLeaf.idtimestampBe8,
-    inner: await anchorLeaf.inner(),
+    entryDigest: await anchorLeaf.entryDigest(),
     checkpoints,
     rootKeys,
     attestations,
@@ -492,13 +491,13 @@ function reportRunError(
 
 /**
  * Anchor-only leaf material (FOR-297 approach C): what `finishVerify` needs
- * to recompute the receipt's peak without any signature — the sequenced
- * idtimestamp plus a supplier for the leaf ContentHash (`SHA-256(payload)`
- * for `verify`, the grant commitment hash for `verify-grant`).
+ * to recompute the receipt's peak without any signature — a supplier for the
+ * entry-digest (the statement's data-hash for `verify`, the grant's inner
+ * hash for `verify-grant`; ADR-0072 D2, D3). The idtimestamp is read from
+ * the receipt (D1).
  */
 type AnchorLeaf = {
-  idtimestampBe8: Uint8Array;
-  inner: () => Promise<Uint8Array>;
+  entryDigest: () => Promise<Uint8Array>;
 };
 
 /**
@@ -520,16 +519,13 @@ async function tryAnchorOnlyVerify(
 ): Promise<boolean> {
   let recomputed: Awaited<ReturnType<typeof recomputeReceiptPeak>>;
   try {
-    const inner = await anchorLeaf.inner();
     recomputed = await recomputeReceiptPeak({
       receiptCbor: artifacts.receiptCbor,
-      idtimestampBe8: anchorLeaf.idtimestampBe8,
-      inner,
+      entryDigest: await anchorLeaf.entryDigest(),
     });
   } catch {
     return false; // unparsable leaf material — report the offline failure
   }
-  if (!recomputed.inclusionOk) return false;
 
   let anchor: AnchorCheck & Partial<SnapshotAnchorCheck>;
   try {
@@ -838,14 +834,8 @@ export async function finishVerify(
       if (anchorLeaf !== undefined && ctx.anchor !== "checkpoints") {
         const recomputed = await recomputeReceiptPeak({
           receiptCbor: artifacts.receiptCbor,
-          idtimestampBe8: anchorLeaf.idtimestampBe8,
-          inner: await anchorLeaf.inner(),
+          entryDigest: await anchorLeaf.entryDigest(),
         });
-        if (!recomputed.inclusionOk) {
-          throw new Error(
-            "the receipt's inclusion proof does not verify against its attached peak",
-          );
-        }
         recomputedPeak = recomputed.peak;
       }
       if (ctx.anchor === "accumulator") {
@@ -896,10 +886,9 @@ export async function finishVerify(
           if (recomputedPeak === undefined && anchorLeaf !== undefined) {
             const recomputed = await recomputeReceiptPeak({
               receiptCbor: artifacts.receiptCbor,
-              idtimestampBe8: anchorLeaf.idtimestampBe8,
-              inner: await anchorLeaf.inner(),
+              entryDigest: await anchorLeaf.entryDigest(),
             });
-            if (recomputed.inclusionOk) recomputedPeak = recomputed.peak;
+            recomputedPeak = recomputed.peak;
           }
           if (recomputedPeak !== undefined) {
             try {
@@ -1003,8 +992,10 @@ export async function finishVerify(
 
 /**
  * `forestrie verify` (FOR-347): the generic, SCITT-compatible offline verify.
- * The leaf commits `SHA-256(idtimestamp ‖ SHA-256(payload))`; the caller passes
- * the EXACT registered payload (`--payload`, e.g. a signed statement COSE). No
+ * The leaf commits the statement's entry-digest (the D2 data-hash) and the
+ * receipt's ts-leaf-data; the caller passes the EXACT registered statement
+ * (`--payload`, a signed statement COSE), and the idtimestamp is read from
+ * the receipt. No
  * network during the core verify; add `--univocity/--log-id/--rpc-url` to also
  * check the on-chain accumulator.
  */
@@ -1030,8 +1021,7 @@ export async function runVerify(
         // Genesis, if also given, only supplies the forest chain id.
         verifyReceiptOfflineWithKeys({
           receiptCbor: artifacts.receiptCbor,
-          payload: artifacts.payload,
-          idtimestampBe8: artifacts.idtimestampBe8,
+          statement: artifacts.statement,
           trustKeys: [knownKey],
           ...(atts.length > 0 ? { ks256Attestations: atts } : {}),
           ...(artifacts.genesisCbor !== undefined
@@ -1041,8 +1031,7 @@ export async function runVerify(
       : // Parsing guarantees --genesis when --known-log-key is absent.
         verifyReceiptOffline({
           receiptCbor: artifacts.receiptCbor,
-          payload: artifacts.payload,
-          idtimestampBe8: artifacts.idtimestampBe8,
+          statement: artifacts.statement,
           genesisCbor: artifacts.genesisCbor!,
           ...(atts.length > 0 ? { ks256Attestations: atts } : {}),
         });
@@ -1074,14 +1063,7 @@ export async function runVerify(
     options,
     artifacts,
     result,
-    {
-      idtimestampBe8: artifacts.idtimestampBe8,
-      inner: async () =>
-        new Uint8Array(
-          // Copy pins the generic to ArrayBuffer for the dom BufferSource type.
-          await crypto.subtle.digest("SHA-256", new Uint8Array(artifacts.payload)),
-        ),
-    },
+    { entryDigest: () => statementEntryDigest(artifacts.statement) },
     ks256,
   );
 }
@@ -1105,11 +1087,11 @@ export async function runVerifyGrant(
   out: Out,
   options: VerifyGrantOptions,
 ): Promise<void> {
-  let artifacts: ReturnType<typeof loadVerifyArtifacts>;
+  let artifacts: Awaited<ReturnType<typeof loadVerifyArtifacts>>;
   let attestations: Ks256Attestation[];
   let knownKey: Awaited<ReturnType<typeof parseKnownLogKey>> | undefined;
   try {
-    artifacts = loadVerifyArtifacts(options);
+    artifacts = await loadVerifyArtifacts(options);
     attestations = loadAttestations(options.ks256Attestations);
     knownKey = await parseKnownKeyForRun(options);
   } catch (err) {
@@ -1122,7 +1104,6 @@ export async function runVerifyGrant(
       ? verifyGrantReceiptOfflineWithKeys({
           receiptCbor: artifacts.receiptCbor,
           grant: artifacts.grant,
-          idtimestampBe8: artifacts.idtimestampBe8,
           trustKeys: [knownKey],
           ...(atts.length > 0 ? { ks256Attestations: atts } : {}),
           ...(artifacts.genesisCbor !== undefined
@@ -1132,7 +1113,6 @@ export async function runVerifyGrant(
       : verifyGrantReceiptOffline({
           receiptCbor: artifacts.receiptCbor,
           grant: artifacts.grant,
-          idtimestampBe8: artifacts.idtimestampBe8,
           genesisCbor: artifacts.genesisCbor!,
           ...(atts.length > 0 ? { ks256Attestations: atts } : {}),
         });
@@ -1162,10 +1142,7 @@ export async function runVerifyGrant(
     options,
     artifacts,
     result,
-    {
-      idtimestampBe8: artifacts.idtimestampBe8,
-      inner: () => grantCommitmentHashFromGrant(artifacts.grant),
-    },
+    { entryDigest: () => grantCommitmentHashFromGrant(artifacts.grant) },
     ks256,
   );
 }
