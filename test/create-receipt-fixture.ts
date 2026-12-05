@@ -465,6 +465,57 @@ export async function buildMultiPeakFixture(): Promise<MultiPeakFixture> {
   };
 }
 
+export type SecondMassifFixture = {
+  rootKeyPair: CryptoKeyPair;
+  genesisCbor: Uint8Array;
+  massifBytes: Uint8Array;
+  /** Sealed size 10 — peaks at mmr indexes 6 and 9. */
+  checkpoint: Uint8Array;
+  /** The leaf at mmr index 8: ordinal 1 of massif 1. */
+  leaf8: FixtureLeaf;
+};
+
+/**
+ * Massif index 1 at height 3 (firstIndex 7): leaves at mmr indexes 7 and 8
+ * hold leaf-table ordinals 0 and 1 of this massif, though their leaf indexes
+ * are 4 and 5. Pins the massif offset in the leaf-table lookup.
+ */
+export async function buildSecondMassifFixture(): Promise<SecondMassifFixture> {
+  const rootKeyPair = await generateP256KeyPair();
+  const rootRaw = new Uint8Array(
+    (await crypto.subtle.exportKey(
+      "raw",
+      rootKeyPair.publicKey,
+    )) as ArrayBuffer,
+  );
+  const genesisCbor = buildGenesisCbor(rootRaw.slice(1));
+
+  const leaf7 = await fixtureLeaf(new Uint8Array(64).fill(0xc7), 0x07, 7n);
+  const leaf8 = await fixtureLeaf(new Uint8Array(64).fill(0xc8), 0x08, 8n);
+  const n9 = await positionCommittedInteriorHash(10n, leaf7.leafHash, leaf8.leafHash);
+  // The first massif's peak (mmr 6) is not read; any signed hash will do.
+  const n6 = new Uint8Array(32).fill(0x66);
+
+  return {
+    rootKeyPair,
+    genesisCbor,
+    massifBytes: buildV2MassifBytes({
+      massifHeight: 3,
+      massifIndex: 1,
+      logHashes: [leaf7.leafHash, leaf8.leafHash, n9],
+      leafRecords: [leaf7, leaf8].map(leafRecordOf),
+    }),
+    checkpoint: buildV2CheckpointBytes({
+      mmrSize: 10n,
+      peakReceipts: [
+        await signDetachedPeakReceipt(rootKeyPair, n6),
+        await signDetachedPeakReceipt(rootKeyPair, n9),
+      ],
+    }),
+    leaf8,
+  };
+}
+
 /** Flip a bit in the sibling node (n0) log data — last 4 fields are nodes. */
 export function tamperMassifSibling(massifBytes: Uint8Array): Uint8Array {
   const tampered = massifBytes.slice();

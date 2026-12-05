@@ -17,6 +17,7 @@ import { parseCreateReceiptOptions } from "../src/options/create-receipt.js";
 import {
   buildCreateReceiptFixture,
   buildMultiPeakFixture,
+  buildSecondMassifFixture,
   buildV2CheckpointBytes,
   buildV2MassifBytes,
   tamperMassifSibling,
@@ -155,6 +156,23 @@ describe("create-receipt (checkpoint mode)", () => {
     // verifier reads it from the receipt, nobody supplies it.
     expect(verified.inclusion?.idtimestamp).toBe(0x0202020202020202n);
     expect(verified.inclusion?.mmrIndex).toBe(1n);
+  });
+
+  test("a leaf in massif 1 takes its ts-leaf-data from that massif's own leaf table", async () => {
+    const m1 = await buildSecondMassifFixture();
+    const derived = await deriveCheckpointReceipt({
+      massifBytes: m1.massifBytes,
+      checkpointBytes: m1.checkpoint,
+      mmrIndex: 8n,
+    });
+    const verified = await verifyGrantReceiptOffline({
+      genesisCbor: m1.genesisCbor,
+      receiptCbor: derived.receiptCbor,
+      grant: m1.leaf8.grant,
+    });
+    expect({ ok: verified.ok, stage: verified.stage }).toEqual({ ok: true, stage: "binding" });
+    expect(verified.inclusion?.idtimestamp).toBe(0x0808080808080808n);
+    expect(verified.inclusion?.mmrIndex).toBe(8n);
   });
 
   test("a massif whose leaf table has no record for the leaf fails derive with leaf_record_missing", async () => {
