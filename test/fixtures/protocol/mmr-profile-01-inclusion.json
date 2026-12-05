@@ -153,7 +153,7 @@
     "result": "reject",
     "reason": "receipt_malformed"
    },
-   "note": "the proof [3, path, h''] for the entry at leaf index 3: a transparency service omits an empty ts-leaf-data so that a proof has one encoding (-01 \u00a75), so h'' is malformed at any index, refused when the proof is decoded, before the D1 read"
+   "note": "the proof [3, path, h''] for the entry at leaf index 3: a transparency service omits an empty ts-leaf-data so that a proof has one encoding (-01 §5), so h'' is malformed at any index, refused when the proof is decoded, before the D1 read"
   },
   {
    "name": "reject/ts-leaf-data-version-2",
@@ -419,7 +419,7 @@
     "result": "reject",
     "reason": "receipt_malformed"
    },
-   "note": "a 33-byte path element: a node is hashed with its sibling unframed, BE8(pos) \u2016 left \u2016 right, so a 33-byte sibling beside a 31-byte value could re-split an honest parent's preimage; a path element is exactly 32 bytes, so a verifier that refuses only short elements is not enough"
+   "note": "a 33-byte path element: a node is hashed with its sibling unframed, BE8(pos) ‖ left ‖ right, so a 33-byte sibling beside a 31-byte value could re-split an honest parent's preimage; a path element is exactly 32 bytes, so a verifier that refuses only short elements is not enough"
   },
   {
    "name": "reject/empty-path-element",
@@ -504,6 +504,42 @@
     "reason": "signature_invalid"
    },
    "note": "signed with alg -7.0 as a half float (f9 c700): alg is an integer (ADR-0075 D3), so a float equal to -7 is not ES256, and the receipt is refused as one of any other alg is"
+  },
+  {
+   "name": "reject/grant-flags-7-bytes",
+   "entry": {
+    "kind": "raw-grant",
+    "payload_hex": "a601582000000000000000000000000000000000000102030405060708090a0b0c0d0e0f02582000000000000000000000000000000000101112131415161718191a1b1c1d1e1f034700000000000001041903e805010642abcd"
+   },
+   "receipt_hex": "d2845819a3012604505b342dbc6841236c8ba13135db640c5919018b03a119018ca1208158518300825820877a7f3208fa70ed930e5f508f503d0b0f6684b09a1656178215e263295a27f75820846eed53236f8f501e584f2eed8bd2a7607be8f7953acd38bab662bf0d2248104901019ad40000000000f658405fda16827e4840bff2f4ad9b3979bbf4eba0443bbb7c5b040fb264e4ff2a6f651bd34ce11c810035d9432df77a32f3732d3c7310b3c5d551e8259491d8c45261",
+   "expect": {
+    "result": "reject",
+    "reason": "grant_payload_mismatch"
+   }
+  },
+  {
+   "name": "reject/grant-log-id-high-byte-01",
+   "entry": {
+    "kind": "raw-grant",
+    "payload_hex": "a601582001000000000000000000000000000000000102030405060708090a0b0c0d0e0f02582000000000000000000000000000000000101112131415161718191a1b1c1d1e1f03480000000000000001041903e805010642abcd"
+   },
+   "receipt_hex": "d2845819a3012604505b342dbc6841236c8ba13135db640c5919018b03a119018ca120815873830b835820ca73374e3d4070474e0944761eb814bd794d7711239f70b84558ee96be2fcd0d58208ca976bdb23b2c22bed096fb6d7db15d40c49550c5a2f35abe6f88aa9909b245582000a48a92a08e317db832baed893d308fa43313cef6c312929fc0a40609f0dca44901019ad40000000007f658409d85c8d621af4ec697d26970ceed40d89ef57ce3bd8f75d136e94f56d695a1801ae15fe7ef5b30121679bedd1f71d315113df8a77762364fc11faab934a811f3",
+   "expect": {
+    "result": "reject",
+    "reason": "grant_payload_mismatch"
+   }
+  },
+  {
+   "name": "reject/grant-owner-log-id-high-byte-01",
+   "entry": {
+    "kind": "raw-grant",
+    "payload_hex": "a601582000000000000000000000000000000000000102030405060708090a0b0c0d0e0f02582001000000000000000000000000000000101112131415161718191a1b1c1d1e1f03480000000000000001041903e805010642abcd"
+   },
+   "receipt_hex": "d2845819a3012604505b342dbc6841236c8ba13135db640c5919018b03a119018ca120815851830f8258200213ca9bbff10d96291e464cf6b40b69c3cdba3820af2496f25c919001b8fd6b58209e90bcb9303c0913d93ff3cc72156ca44d405a002d73216dad5e7641b2708dc74901019ad40000000008f65840a49af914c0a6694beef49d19f302e156c3263d4834d18cfdd43cc267b296e363556789f30715105930a198f6001f1c05f264b269983fdac583b5bc63ec42f7ba",
+   "expect": {
+    "result": "reject",
+    "reason": "grant_payload_mismatch"
+   }
   }
  ]
 }

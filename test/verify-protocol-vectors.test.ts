@@ -33,7 +33,8 @@ type Row = {
   name: string;
   entry:
     | { kind: "statement"; statement_hex: string }
-    | { kind: "grant"; grant: GrantFields };
+    | { kind: "grant"; grant: GrantFields }
+    | { kind: "raw-grant"; payload_hex: string };
   receipt_hex: string;
   expect: { result: "accept" | "reject"; reason?: string };
 };
@@ -102,13 +103,15 @@ async function verifyRow(
         }),
       );
     } else {
+      const payload =
+        row.entry.kind === "raw-grant"
+          ? fromHex(row.entry.payload_hex)
+          : encodeGrantPayload(grantOf(row.entry.grant));
       await runVerifyGrant(
         out,
         parseVerifyGrantOptions({
           receipt: receiptPath,
-          "committed-grant": Buffer.from(
-            encodeGrantPayload(grantOf(row.entry.grant)),
-          ).toString("base64"),
+          "committed-grant": Buffer.from(payload).toString("base64"),
           "known-log-key": knownKeyB64,
           json: true,
         }),
@@ -134,6 +137,13 @@ describe("verify against the protocol's -01 receipts of inclusion", () => {
         expect(report.reason).toBeUndefined();
         expect(report.ok).toBe(true);
         expect(exitCode).toBe(0);
+      } else if (row.entry.kind === "raw-grant") {
+        // A raw payload refused while loading never reaches the receipt
+        // check: the input error carries the vector's reason.
+        expect((report as unknown as { message: string }).message).toContain(
+          row.expect.reason!,
+        );
+        expect(exitCode).toBe(1);
       } else {
         // A negative control surfaces its reason and exits 1.
         expect(report.ok).toBe(false);

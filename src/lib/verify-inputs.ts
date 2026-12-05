@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { decodeGrantPayload } from "@forestrie/encoding";
 import {
   decodeForestrieGrantCose,
+  grantFieldsInnerHash,
+  ReceiptRefusal,
   type VerifyGrantReceiptOfflineInput,
   type VerifyReceiptOfflineInput,
 } from "@forestrie/receipt-verify";
@@ -94,6 +96,18 @@ async function decodeGrantBytes(
     return { grant: decoded.grant };
   } catch {
     // Not a Forestrie-Grant COSE Sign1 — fall through to raw payload CBOR.
+  }
+  // The raw payload is the -65538 container. Refuse what a verifier must
+  // (keys 1 to 6 only, fixed widths, deterministic CBOR, zero log-id high
+  // half: ADR-0076 D2) before the lenient decode below pads or truncates it
+  // into the same entry-digest as a conforming grant.
+  try {
+    await grantFieldsInnerHash(bytes);
+  } catch (err) {
+    if (err instanceof ReceiptRefusal) {
+      throw new Error(`${err.reason}: ${err.message}`);
+    }
+    throw err;
   }
   return { grant: decodeGrantPayload(bytes) };
 }
