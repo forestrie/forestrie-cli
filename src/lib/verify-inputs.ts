@@ -3,7 +3,6 @@ import { decodeGrantPayload } from "@forestrie/encoding";
 import {
   decodeForestrieGrantCose,
   grantFieldsInnerHash,
-  ReceiptRefusal,
   type VerifyGrantReceiptOfflineInput,
   type VerifyReceiptOfflineInput,
 } from "@forestrie/receipt-verify";
@@ -87,28 +86,25 @@ function decodeBase64(b64: string): Uint8Array {
   return bytes;
 }
 
+/** True when the bytes open with a CBOR map (major type 5): a raw payload. */
+function isCborMap(bytes: Uint8Array): boolean {
+  return bytes.length > 0 && bytes[0]! >> 5 === 5;
+}
+
 /** Decode grant bytes: Forestrie-Grant COSE Sign1 first, raw payload CBOR second. */
 async function decodeGrantBytes(
   bytes: Uint8Array,
 ): Promise<Pick<VerifyGrantReceiptOfflineInput, "grant">> {
-  try {
+  if (!isCborMap(bytes)) {
+    // Not a raw payload, so a COSE Sign1: its refusal is the answer.
     const decoded = await decodeForestrieGrantCose(bytes);
     return { grant: decoded.grant };
-  } catch {
-    // Not a Forestrie-Grant COSE Sign1 — fall through to raw payload CBOR.
   }
   // The raw payload is the -65538 container. Refuse what a verifier must
   // (keys 1 to 6 only, fixed widths, deterministic CBOR, zero log-id high
   // half: ADR-0076 D2) before the lenient decode below pads or truncates it
   // into the same entry-digest as a conforming grant.
-  try {
-    await grantFieldsInnerHash(bytes);
-  } catch (err) {
-    if (err instanceof ReceiptRefusal) {
-      throw new Error(`${err.reason}: ${err.message}`);
-    }
-    throw err;
-  }
+  await grantFieldsInnerHash(bytes);
   return { grant: decodeGrantPayload(bytes) };
 }
 

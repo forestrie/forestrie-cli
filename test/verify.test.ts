@@ -206,6 +206,24 @@ describe("forestrie verify — offline (no network)", () => {
     expect(report.stage).toBe("input");
   });
 
+  test("a refused Forestrie-Grant COSE reports the COSE refusal once, not a raw-payload failure", async () => {
+    // Signed payload no longer the hash of the -65538 fields (the -00 shape).
+    const cose = new Uint8Array(fx.grantCoseCbor);
+    cose[cose.length - 64 - 2 - 1]! ^= 0xff; // last payload byte; 0x58 0x40 + 64-byte signature follow
+    const r = await verifyInProcess(
+      baseArgs({
+        "committed-grant": Buffer.from(cose).toString("base64"),
+        json: true,
+      }),
+    );
+    expect(r.exitCode).toBe(1);
+    const report = JSON.parse(r.stdout) as VerifyErrorReport;
+    expect(report.stage).toBe("input");
+    expect(report.message).toBe(
+      "grant_payload_mismatch: the -65538 fields do not hash to the signed payload",
+    );
+  });
+
   test("tampered signature fails at stage=signature, exit 1", async () => {
     const r = await verifyInProcess(
       baseArgs({ receipt: file("receipt-bad-sig.cbor"), json: true }),
