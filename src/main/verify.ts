@@ -25,6 +25,7 @@ import {
   readRpcChainId,
   receiptLeafIndex,
   recomputeReceiptPeak,
+  toContractLogId,
   type AnchorCheck,
 } from "../lib/verify-anchored.js";
 import {
@@ -115,7 +116,9 @@ async function checkSnapshotAnchor(
   const snapshot = decodeKnownAccumulator(
     new Uint8Array(readFileSync(ctx.knownAccumulator!)),
   );
-  assertSnapshotBinding(snapshot, { logId: ctx.logId });
+  assertSnapshotBinding(snapshot, {
+    logId: ctx.logId === undefined ? undefined : toContractLogId(ctx.logId),
+  });
   const massifBytes =
     ctx.massif !== undefined
       ? new Uint8Array(readFileSync(ctx.massif))

@@ -20,6 +20,7 @@ import {
   loadPayloadVerifyArtifacts,
   loadVerifyArtifacts,
 } from "../lib/verify-inputs.js";
+import { toContractLogId } from "../lib/verify-anchored.js";
 import { loadCheckpointChainFiles } from "../lib/verify-checkpoint-chain.js";
 import {
   assertSnapshotBinding,
@@ -565,7 +566,8 @@ function loadFreshenSnapshot(
   // the binding it has no target for.)
   assertSnapshotBinding(snapshot, {
     univocity: options.univocity,
-    logId: options.logId,
+    logId:
+      options.logId === undefined ? undefined : toContractLogId(options.logId),
   });
   return snapshot;
 }

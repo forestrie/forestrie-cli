@@ -1122,6 +1122,29 @@ describe("forestrie verify-grant — known accumulator snapshot (FOR-297 D5)", (
     expect(report.message).toContain("bound to log");
   });
 
+  test("a 64-hex --log-id with a non-zero high half is refused in accumulator mode (ADR-0076)", async () => {
+    // The snapshot carries the same bad id, so the binding comparison alone
+    // would agree: only the zero-high-half check can refuse it.
+    const badId = contractLogIdBytes(FIXTURE_LOG_ID);
+    badId[0] = 0x01;
+    const snap = snapshotFile(
+      "acc-high-half.cbor",
+      snapshotBytes({ logId: badId }),
+    );
+    const r = await verifyInProcess(
+      baseArgs({
+        receipt: file("receipt-child.cbor"),
+        "known-accumulator": snap,
+        "log-id": Buffer.from(badId).toString("hex"),
+        json: true,
+      }),
+    );
+    expect(r.exitCode).toBe(1);
+    const report = JSON.parse(r.stdout) as VerifyErrorReport;
+    expect(report.error).toBe("anchor_check_failed");
+    expect(report.message).toContain("non-zero high half");
+  });
+
   test("--known-accumulator conflicts with a live chain read", () => {
     expect(() =>
       parseVerifyGrantOptions(
