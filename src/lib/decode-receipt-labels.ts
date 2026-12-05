@@ -4,23 +4,27 @@
  * and unknown labels are always shown raw, never dropped.
  *
  * Sources: RFC 9052 (COSE headers), RFC 9597 (CWT claims header 15),
- * RFC 8392 (CWT claim keys), draft-ietf-cose-merkle-tree-proofs
- * (395 vds / 396 verifiable proofs), and the forestrie private-use
- * labels (canopy grants.md, ADR-0046, plan-0033 format v3,
- * `@forestrie/receipt-verify` forest-genesis-labels). The forestrie
- * private-use codepoints are normatively registered in
- * forestrie/protocol's spec/label-registry.md — see that doc for
- * -65800 (ALG_ES256_WEBAUTHN / TBD1), -65801 (TBD2), and -66535
- * (SealDelegationProofLabel).
+ * RFC 8392 (CWT claim keys), RFC 9942 (394 receipts / 395 vds / 396
+ * verifiable proofs), and the forestrie private-use labels
+ * (`@forestrie/receipt-verify` forest-genesis-labels). The display names are
+ * the ones forestrie/protocol's spec/label-registry.md prescribes: a
+ * decoder that prints a name for a codepoint prints that string, so two
+ * tools describing the same bytes agree. That table settles the wording,
+ * this file adopts it, and mcp-verify's decode-receipt then mirrors this
+ * file.
  */
 
 /** CBOR tag for COSE_Sign1 (RFC 9052 §2). */
 export const COSE_SIGN1_TAG = 18;
 
-/** Verifiable proofs unprotected header (draft-ietf-cose-merkle-tree-proofs). */
+/** Verifiable proofs unprotected header (RFC 9942). */
 export const VERIFIABLE_PROOFS_LABEL = 396;
-/** Verifiable data structure protected header (draft-ietf-cose-merkle-tree-proofs). */
+/** Verifiable data structure protected header (RFC 9942). */
 export const VDS_LABEL = 395;
+/** Receipts of a transparent statement, unprotected (RFC 9942, ADR-0072 D5). */
+export const RECEIPTS_LABEL = 394;
+/** The session-key endorsement CWT, protected (RFC 9528, ADR-0071). */
+export const KCWT_LABEL = 13;
 /** CWT claims in a COSE header (RFC 9597). */
 export const CWT_CLAIMS_LABEL = 15;
 /** Delegation certificate — Custodian per-log delegation, nested COSE_Sign1. */
@@ -35,7 +39,7 @@ export const SEAL_PEAK_RECEIPTS_LABEL = -65931;
  */
 export const TREE_SIZE_2_LABEL = -65933;
 
-/** Inclusion proofs key inside header 396. */
+/** Inclusion proofs key inside header 396 (an array of proofs). */
 export const PROOFS_INCLUSION_KEY = -1;
 /** Consistency proofs key inside header 396. */
 export const PROOFS_CONSISTENCY_KEY = -2;
@@ -54,14 +58,33 @@ export const HEADER_LABELS: ReadonlyMap<number, LabelInfo> = new Map([
   [4, { name: "kid" }],
   [5, { name: "IV" }],
   [6, { name: "partial IV" }],
+  [
+    KCWT_LABEL,
+    {
+      name: "kcwt",
+      note:
+        "RFC 9528: a CWT holding a COSE_Key; on an endorsed entry, the " +
+        "session-key endorsement (ADR-0071), read only from the protected header",
+    },
+  ],
   [CWT_CLAIMS_LABEL, { name: "CWT claims", note: "RFC 9597" }],
+  [16, { name: "type", note: "RFC 9596" }],
+  [
+    RECEIPTS_LABEL,
+    {
+      name: "receipts",
+      note:
+        "RFC 9942: an array of receipts; exactly one on a Forestrie-Grant " +
+        "(ADR-0072 D5, ADR-0073)",
+    },
+  ],
   [
     VDS_LABEL,
-    { name: "verifiable data structure", note: "COSE receipts (RFC 9942)" },
+    { name: "verifiable data structure", note: "RFC 9942, -01" },
   ],
   [
     VERIFIABLE_PROOFS_LABEL,
-    { name: "verifiable proofs", note: "COSE receipts (RFC 9942)" },
+    { name: "verifiable proofs", note: "RFC 9942, -01" },
   ],
   [
     DELEGATION_CERT_LABEL,
@@ -70,7 +93,15 @@ export const HEADER_LABELS: ReadonlyMap<number, LabelInfo> = new Map([
       note: "forestrie: Custodian per-log delegation (nested COSE_Sign1)",
     },
   ],
-  [-65537, { name: "idtimestamp", note: "forestrie private-use" }],
+  [
+    -65537,
+    {
+      name: "idtimestamp (retired)",
+      note:
+        "forestrie: retired by ADR-0072 D5; a receipt's ts-leaf-data " +
+        "carries the idtimestamp now",
+    },
+  ],
   [-65538, { name: "forestrie grant v0", note: "forestrie private-use" }],
   [
     -65800,
@@ -84,10 +115,11 @@ export const HEADER_LABELS: ReadonlyMap<number, LabelInfo> = new Map([
   [
     -65801,
     {
-      name: "session key endorsement",
+      name: "session key endorsement (retired)",
       note:
-        "forestrie TBD2: the endorsement COSE_Sign1, embedded as a bstr " +
-        "(unprotected, leaf-admission-and-session-endorsement.md)",
+        "forestrie: retired by ADR-0071, the endorsement rides at kcwt (13) " +
+        "in the protected header; in an entry's unprotected header the " +
+        "label is ignored (ADR-0077)",
     },
   ],
   [
@@ -114,10 +146,17 @@ export const HEADER_LABELS: ReadonlyMap<number, LabelInfo> = new Map([
     },
   ],
   [-68009, { name: "forest genesis version", note: "forestrie private-use" }],
+  [-68010, { name: "bootstrap log id", note: "forestrie private-use" }],
   [-68011, { name: "univocity address", note: "forestrie private-use" }],
+  [
+    -68012,
+    { name: "legacy chain ids", note: "forestrie: retired, a decoder rejects it" },
+  ],
   [-68013, { name: "chain id", note: "forestrie private-use" }],
   [-68014, { name: "forest genesis alg", note: "forestrie private-use" }],
   [-68015, { name: "bootstrap key", note: "forestrie private-use" }],
+  [-68016, { name: "univocity variant", note: "forestrie private-use" }],
+  [-68017, { name: "univocity deployer", note: "forestrie private-use" }],
 ]);
 
 /** COSE algorithm names (RFC 9053 + forestrie private-use). */
@@ -136,17 +175,16 @@ export const ALG_NAMES: ReadonlyMap<number, string> = new Map([
 
 /**
  * Verifiable data structure ids (the COSE receipts registry, RFC 9942).
- * 3 is NOT a registered codepoint: draft-bryce-cose-receipts-mmr-profile
- * requests TBD_1 (registration pending). The Go sealer emits `395: 3` on
- * every checkpoint and peak receipt; the TypeScript exporters do not, so a
- * verifier must not require it. Render it as the draft's unregistered
+ * 3 is NOT a registered codepoint: draft-ietf-scitt-receipts-mmr-profile-01
+ * section 10 requests it as `TBD_1`. Every Forestrie receipt carries it and
+ * every verifier compares it (ADR-0072 D7). Render it as the requested
  * codepoint, never as registry fact. The display strings are the protocol
  * registry's (spec/label-registry.md).
  */
 export const VDS_NAMES: ReadonlyMap<number, string> = new Map([
   [1, "RFC9162_SHA256 (Certificate Transparency)"],
   [2, "CCF_LEDGER_SHA256"],
-  [3, "MMR profile (draft-bryce, codepoint TBD)"],
+  [3, "MMR profile (draft-ietf-scitt-receipts-mmr-profile-01, codepoint requested)"],
 ]);
 
 /** CWT claim keys (RFC 8392 §3.1, cnf per RFC 8747). */
@@ -171,7 +209,7 @@ export const COSE_KEY_PARAM_NAMES: ReadonlyMap<number, string> = new Map([
   [-3, "y"],
 ]);
 
-/** Keys inside header 396 (draft-ietf-cose-merkle-tree-proofs). */
+/** Keys inside header 396 (RFC 9942). */
 export const PROOF_KIND_NAMES: ReadonlyMap<number, string> = new Map([
   [PROOFS_INCLUSION_KEY, "inclusion proofs"],
   [PROOFS_CONSISTENCY_KEY, "consistency proofs"],
