@@ -134,8 +134,8 @@ export async function checkReceiptAnchoredToSnapshot(opts: {
     );
   }
   if (!bytesEqual(computed.leafValue, leafHash)) {
-    // The massif's leaf disagrees with the payload-derived commitment — the
-    // extension cannot bind this payload.
+    // The massif's leaf disagrees with the leaf the entry-digest and receipt
+    // commit — the extension cannot bind this entry.
     return {
       ...base,
       anchored: false,

@@ -412,7 +412,7 @@ forestrie verify \
 verify: parse     ok      — receipt COSE decodes; genesis trust root loads (ES256)
 verify: signature ok      — checkpoint signature verifies under the genesis trust key
 verify: inclusion ok      — proof path recomputes the checkpoint peak
-verify: binding   ok      — leaf binds the grant's inner hash, at the receipt's ts-leaf-data
+verify: binding   ok      — leaf commits the entry-digest with the receipt's ts-leaf-data and index
 PASS: receipt verified offline against the cached checkpoint
 ```
 

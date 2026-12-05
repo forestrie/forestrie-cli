@@ -26,7 +26,7 @@ export const STAGE_NARRATION: Record<ReceiptVerifyStage, string> = {
   parse: "receipt COSE decodes; genesis trust root loads (ES256)",
   signature: "checkpoint signature verifies under the genesis trust key",
   inclusion: "proof path recomputes the checkpoint peak",
-  binding: "leaf commits the payload (SHA-256) at the receipt idtimestamp",
+  binding: "leaf commits the entry-digest with the receipt's ts-leaf-data and index",
 };
 
 /**
@@ -52,7 +52,7 @@ export type StageRow = {
  * signed (including KS256 roots: ecrecover / ERC-1271), with the grant
  * inclusion re-proven and the accumulator consistency-gated at publish.
  * Univocity does NOT check delegation expiry, so neither does this path.
- * If the locally-recomputed peak (from `leaf(payload, idtimestamp)` + the
+ * If the locally-recomputed peak (from the leaf the receipt binds (entry-digest, ts-leaf-data, index) + the
  * receipt's proof path) appears in the accumulator, inclusion and binding
  * hold and the split-view check is the contract's own state.
  *

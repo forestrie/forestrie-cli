@@ -1078,10 +1078,10 @@ async function parseKnownKeyForRun(options: {
 
 /**
  * `forestrie verify-grant` (FOR-347): verify a forestrie authority/grant
- * receipt. A thin wrapper over the same core — it derives the grant commitment
- * preimage from a structured grant and verifies it as the leaf payload. The
- * receipt is a standard COSE Receipt; only the payload is forestrie-specific
- * (chosen to match the on-chain univocity accumulator).
+ * receipt. A thin wrapper over the same core — it takes the grant's inner hash as
+ * the entry-digest and verifies the leaf commits it (ADR-0072 D3). The
+ * receipt is a standard COSE Receipt; only the entry-digest is
+ * forestrie-specific (chosen to match the on-chain univocity accumulator).
  */
 export async function runVerifyGrant(
   out: Out,

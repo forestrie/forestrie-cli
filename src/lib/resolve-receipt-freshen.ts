@@ -18,7 +18,8 @@
  *
  * The leaf VALUE is not in the stale receipt (its payload is detached — verify
  * recomputes it), so freshen recomputes it exactly as `verify` does:
- * `univocityLeafHash(idtimestamp, inner)` (see the `inner` note below).
+ * the leaf hash of the entry-digest, the receipt's ts-leaf-data and the node
+ * index (see the `entryDigest` notes below).
  * `freshenReceipt` needs it for its fail-closed self-check (recomputed peak ==
  * folded accumulator peak), so a bad chain/leaf throws here rather than minting
  * a bad receipt.
