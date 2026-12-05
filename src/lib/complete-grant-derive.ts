@@ -41,6 +41,7 @@ export type CompleteGrantReason =
   | "checkpoint_consistency_invalid"
   | "checkpoint_does_not_cover_leaf"
   | "leaf_not_in_massif"
+  | "index_not_a_leaf"
   | "leaf_record_missing"
   | "derive_failed";
 

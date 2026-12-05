@@ -9,6 +9,7 @@ import {
   type MassifNodeStore,
   type ParsedCheckpoint,
 } from "@forestrie/receipt-verify";
+import { indexHeight } from "@forestrie/merklelog";
 import { leafIdtimestamp } from "./leaf-idtimestamp.js";
 
 /**
@@ -32,6 +33,7 @@ export type CreateReceiptReason =
   | "checkpoint_consistency_invalid"
   | "checkpoint_does_not_cover_leaf"
   | "leaf_not_in_massif"
+  | "index_not_a_leaf"
   | "leaf_record_missing"
   | "derive_failed";
 
@@ -174,6 +176,17 @@ export async function deriveCheckpointReceipt(input: {
       `leaf mmrIndex ${mmrIndex} is not in this massif blob (massif ` +
         `${store.massifIndex} holds mmr indexes ${store.firstIndex}..` +
         `${store.lastIndex})`,
+    );
+  }
+
+  // An interior node has no leaf-table record, and its receipt would carry
+  // a neighbouring leaf's ts-leaf-data (ADR-0072 D10.1).
+  if (indexHeight(mmrIndex) !== 0) {
+    fail(
+      "derive",
+      "index_not_a_leaf",
+      `mmrIndex ${mmrIndex} is an interior node, not a leaf: only a leaf ` +
+        `has an idtimestamp for its ts-leaf-data`,
     );
   }
 

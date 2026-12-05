@@ -404,6 +404,21 @@ describe("create-receipt error taxonomy", () => {
     expect(report.reason).toBe("leaf_not_in_massif");
   });
 
+  test("an interior node index is not a leaf: stage=derive, structured reason", async () => {
+    // mmrIndex 2 is the parent of leaves 0 and 1.
+    const result = await createReceiptInProcess({
+      massif: file("massif.log"),
+      checkpoint: file("checkpoint8.sth"),
+      "mmr-index": "2",
+      json: true,
+    });
+    expect(result.exitCode).toBe(1);
+    const report = JSON.parse(result.stdout) as CreateReceiptErrorReport;
+    expect(report.error).toBe("create_receipt_derive_failed");
+    expect(report.stage).toBe("derive");
+    expect(report.reason).toBe("index_not_a_leaf");
+  });
+
   test("garbage checkpoint: stage=parse", async () => {
     const result = await createReceiptInProcess({
       massif: file("massif.log"),
