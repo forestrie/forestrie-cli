@@ -427,16 +427,21 @@ describe("fetch-ks256-attestation refusals and pinning", () => {
   test("a receipt without a delegation certificate", async () => {
     // A bare checkpoint-style receipt: reuse the EOA receipt with the
     // label-1000 cert stripped by decoding and re-encoding.
-    const { decodeCborDeterministic, encodeCborDeterministic } = await import(
+    const { encodeCborDeterministic, readCoseSign1 } = await import(
       "@forestrie/encoding"
     );
-    const [p, u, payload, sig] = decodeCborDeterministic(
-      safe.receiptCbor,
-    ) as unknown[];
-    (u as Map<number, unknown>).delete(1000);
+    const sign1 = readCoseSign1(safe.receiptCbor);
+    const u = new Map(sign1.unprotected);
+    u.delete(1000);
+    const body = encodeCborDeterministic([
+      sign1.protectedBstr,
+      u,
+      null,
+      sign1.signature,
+    ]);
     writeFileSync(
       file("nocert-receipt.cbor"),
-      encodeCborDeterministic([p, u, payload, sig]),
+      new Uint8Array([0xd2, ...body]),
     );
     expect(
       await refused("nocert", {}, { receipt: file("nocert-receipt.cbor") }),
@@ -536,7 +541,7 @@ describe("verify (statement path) with --ks256-attestation", () => {
     });
     writeFileSync(file("st-genesis.cbor"), st.genesisCbor);
     writeFileSync(file("st-receipt.cbor"), st.receiptCbor);
-    writeFileSync(file("st-payload.bin"), payload);
+    writeFileSync(file("st-payload.bin"), st.statement!);
     attPath = file("st-att.cbor");
     const f = await fetchAttestation(
       {
@@ -557,7 +562,6 @@ describe("verify (statement path) with --ks256-attestation", () => {
           parseVerifyOptions({
             receipt: file("st-receipt.cbor"),
             payload: file("st-payload.bin"),
-            "entry-id": st.entryIdHex,
             json: true,
             ...args,
           } as LooseArgs),
@@ -592,7 +596,6 @@ describe("verify (statement path) with --ks256-attestation", () => {
     writeFileSync(file("st-eoa-receipt.cbor"), eoaSt.receiptCbor);
     const r = await verifyStatement({
       receipt: file("st-eoa-receipt.cbor"),
-      "entry-id": eoaSt.entryIdHex,
       genesis: file("st-eoa-genesis.cbor"),
       "ks256-attestation": attPath,
     });

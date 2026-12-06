@@ -5,18 +5,16 @@ import path from "node:path";
 import { generateKeyPairSync } from "node:crypto";
 import { createCaptureOut } from "@forestrie/cli-kit/reporting";
 import {
+  COSE_CRV_P256,
+  COSE_EC2_CRV,
+  COSE_EC2_X,
+  COSE_EC2_Y,
+  COSE_KEY_KTY,
+  COSE_KTY_EC2,
   encodeCborDeterministic,
   signCoseSign1Statement,
 } from "@forestrie/encoding";
-import {
-  COSE_CRV,
-  COSE_CRV_P256,
-  COSE_KTY,
-  COSE_KTY_EC2,
-  COSE_X,
-  COSE_Y,
-  parseDelegationCertificate,
-} from "@forestrie/delegation-cose";
+import { parseDelegationCertificate } from "@forestrie/delegation-cose";
 import {
   DelegateFlowError,
   runDelegateFlow,
@@ -58,10 +56,10 @@ async function delegatedCoseKey(pub: CryptoKey): Promise<Uint8Array> {
   const y = new Uint8Array(Buffer.from(jwk.y!, "base64url"));
   return encodeCborDeterministic(
     new Map<number, unknown>([
-      [COSE_KTY, COSE_KTY_EC2],
-      [COSE_CRV, COSE_CRV_P256],
-      [COSE_X, x],
-      [COSE_Y, y],
+      [COSE_KEY_KTY, COSE_KTY_EC2],
+      [COSE_EC2_CRV, COSE_CRV_P256],
+      [COSE_EC2_X, x],
+      [COSE_EC2_Y, y],
     ]),
   );
 }

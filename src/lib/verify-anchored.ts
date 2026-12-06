@@ -1,23 +1,14 @@
 import { bytesEqual } from "./bytes.js";
 import { ethCall, ethRpc, normalizeHexAddress } from "@forestrie/chain-rpc";
-import {
-  decodeCborDeterministic,
-  verifyCoseSign1WithParsedKey,
-} from "@forestrie/encoding";
-import {
-  calculateRoot,
-  verifyInclusion,
-  type Hasher,
-} from "@forestrie/merklelog";
+import { decodeCborDeterministic } from "@forestrie/encoding";
+import { leafValue, type Hasher } from "@forestrie/merklelog";
 import {
   decodeChainBindingFromGenesis,
+  decodeInclusionReceipt,
   decodeTrustRootFromGenesis,
-  parseReceipt,
-  univocityLeafHash,
+  includedPeak,
+  verifyReceiptSignature,
 } from "@forestrie/receipt-verify";
-
-/** Re-exported for existing local consumers (was CLI-private before FOR-297 D5 hoist). */
-export { univocityLeafHash };
 
 /**
  * Chain-anchored receipt check (FOR-347 / demo step 5a): read the
@@ -26,13 +17,12 @@ export { univocityLeafHash };
  * ONLY networked path in `forestrie verify`; the core verify stays pure
  * over bytes.
  *
- * Anchoring test: for a detached-payload receipt the checkpoint signature
+ * Anchoring test: a -01 receipt's payload is detached and its signature
  * covers the peak (COSE detached content), so the peak the receipt commits
  * to is exactly the one the signature verifies over. We therefore try the
  * genesis trust key against each on-chain accumulator peak as the detached
  * payload — a match proves the signed peak is on-chain, and the offline
- * verify already proved leaf inclusion under that same signed peak. For an
- * attached-payload receipt the peak is explicit and byte-compared.
+ * verify already proved leaf inclusion under that same signed peak.
  */
 
 /** Selector for `logState(bytes32)` (arbor publishproof Univocity ABI). */
@@ -76,16 +66,43 @@ export function classifyUnanchoredPeak(
   return "peak_not_current";
 }
 
-/** Leaf MMR index from a parsed receipt proof. */
+/**
+ * Leaf MMR index from a receipt's one inclusion proof (-01: a receipt of
+ * inclusion carries exactly one proof, ADR-0072 D10.3).
+ */
 export function receiptLeafIndex(receiptCbor: Uint8Array): bigint {
-  const { proof } = parseReceipt(receiptCbor);
-  return proof.leafIndex !== undefined ? proof.leafIndex : proof.mmrIndex!;
+  const receipt = decodeInclusionReceipt(receiptCbor);
+  const proof = receipt.proofs[0];
+  if (receipt.proofs.length !== 1 || proof === undefined) {
+    throw new Error(
+      `a Forestrie receipt carries exactly one inclusion proof, got ${receipt.proofs.length}`,
+    );
+  }
+  return proof.mmrIndex;
+}
+
+/**
+ * Refuse a 32-byte log id whose high 16 bytes are not zero. A log id is a
+ * 16-byte UUID padded on the left (protocol ADR-0076): the zero high half
+ * is what keeps a grant's entry-digest apart from a statement's (ADR-0072
+ * D3), so a 32-byte input is held to it rather than cut to its low half.
+ */
+export function assertZeroHighHalf(id: Uint8Array, what: string): void {
+  if (id.length !== 32) return;
+  for (let i = 0; i < 16; i++) {
+    if (id[i] !== 0) {
+      throw new Error(
+        `${what} is a 32-byte id with a non-zero high half: a log id is a 16-byte UUID padded on the left (the high 16 bytes must be zero)`,
+      );
+    }
+  }
 }
 
 /**
  * Normalize a log id (UUID with dashes, 32-hex UUID form, or 64-hex
  * contract form) to the 32-byte contract key: Univocity stores logs with
- * the UUID in the low 16 bytes, zero-padded on the left.
+ * the UUID in the low 16 bytes, zero-padded on the left. The 64-hex form
+ * must have a zero high half (ADR-0076).
  */
 export function toContractLogId(logId: string): string {
   const hex = logId.replace(/-/g, "").replace(/^0x/, "").toLowerCase();
@@ -94,7 +111,9 @@ export function toContractLogId(logId: string): string {
       `--log-id must be a UUID or 16/32-byte hex id, got '${logId}'`,
     );
   }
-  return "0x" + hex.padStart(64, "0");
+  const key = hex.padStart(64, "0");
+  assertZeroHighHalf(hexToBytes(key), `--log-id '${logId}'`);
+  return "0x" + key;
 }
 
 function readWord(hex: string, wordIndex: number): bigint {
@@ -194,54 +213,67 @@ class SubtleHasher implements Hasher {
 }
 
 export type RecomputedPeak = {
-  /** The accumulator peak the leaf's inclusion proof commits to. */
+  /** The accumulator peak the entry's inclusion proof commits to. */
   peak: Uint8Array;
-  /**
-   * True when the proof path checks out: always for a detached receipt (the
-   * peak IS the path recomputation), byte-verified for an attached peak.
-   */
-  inclusionOk: boolean;
+  /** The node index the entry's leaf sits at, read from the receipt. */
+  mmrIndex: bigint;
+  /** The idtimestamp, read from the receipt's ts-leaf-data (D1). */
+  idtimestamp: bigint;
 };
 
 /**
- * Recompute the receipt's accumulator peak from the leaf commitment and the
- * receipt's own inclusion proof — pure bytes, NO signature involved. This is
- * the signature-free half of chain-anchored verification (FOR-297 approach C):
- * `leaf = SHA-256(idtimestamp ‖ inner)`, walk the label-396 proof path to the
- * peak, then the caller matches that peak against the on-chain accumulator.
- * Binding and inclusion are inherent: a wrong payload or tampered path yields
- * a peak that cannot appear in the anchored accumulator.
+ * Recompute the receipt's accumulator peak from the entry-digest and the
+ * receipt's own inclusion proof: pure bytes, NO signature involved. This is
+ * the signature-free half of chain-anchored verification (FOR-297 approach
+ * C). The idtimestamp and the leaf index come from the receipt (ADR-0072
+ * D1); the entry-digest from the entry the caller holds (D2, D3), never
+ * from the receipt. Every -01 node value commits its own position (V35), so
+ * a peak matched by value is matched by position.
+ *
+ * @throws {ReceiptRefusal} when the receipt is malformed or its proof
+ *   breaks a D10 rule.
  */
 export async function recomputeReceiptPeak(opts: {
   receiptCbor: Uint8Array;
-  idtimestampBe8: Uint8Array;
-  /** Leaf ContentHash: SHA-256(payload) or the grant commitment hash. */
-  inner: Uint8Array;
+  /** The entry-digest: the statement's data-hash or a grant's inner hash. */
+  entryDigest: Uint8Array;
 }): Promise<RecomputedPeak> {
-  const { explicitPeak, proof } = parseReceipt(opts.receiptCbor);
-  const leafHash = await univocityLeafHash(opts.idtimestampBe8, opts.inner);
-  const hasher = new SubtleHasher();
-  const leafIdx =
-    proof.leafIndex !== undefined ? proof.leafIndex : proof.mmrIndex!;
-  if (explicitPeak !== null) {
-    const inclusionOk = await verifyInclusion(
-      hasher,
-      leafHash,
-      proof,
-      explicitPeak,
+  const receipt = decodeInclusionReceipt(opts.receiptCbor);
+  return includedPeak(receipt, opts.entryDigest);
+}
+
+/**
+ * The leaf node value of an entry in a receipt, as the massif stores it:
+ * it commits the entry-digest, the ts-leaf-data and the node index.
+ */
+export async function receiptLeafValue(opts: {
+  receiptCbor: Uint8Array;
+  entryDigest: Uint8Array;
+}): Promise<Uint8Array> {
+  const receipt = decodeInclusionReceipt(opts.receiptCbor);
+  const proof = receipt.proofs[0];
+  if (receipt.proofs.length !== 1 || proof === undefined) {
+    throw new Error(
+      `a Forestrie receipt carries exactly one inclusion proof, got ${receipt.proofs.length}`,
     );
-    return { peak: explicitPeak, inclusionOk };
   }
-  const peak = await calculateRoot(hasher, leafHash, proof, leafIdx);
-  return { peak, inclusionOk: true };
+  if (proof.tsLeafData === null) {
+    throw new Error("the receipt's proof carries no ts-leaf-data");
+  }
+  return leafValue(
+    new SubtleHasher(),
+    proof.mmrIndex,
+    proof.tsLeafData,
+    opts.entryDigest,
+  );
 }
 
 /**
  * Assert the receipt's peak is anchored in the on-chain accumulator.
  * Two peak-location strategies:
- * - default (offline verify passed): a detached receipt's peak is located by
+ * - default (offline verify passed): the receipt peak is located by
  *   trying the genesis trust key against each on-chain peak as the detached
- *   payload; an attached peak is byte-compared.
+ *   payload.
  * - `recomputedPeak` (anchor-only, FOR-297 approach C): the caller recomputed
  *   the peak from leaf + proof via {@link recomputeReceiptPeak}; byte-compare
  *   it directly — no signature, no trust key. Trust is the contract anchor.
@@ -280,16 +312,16 @@ export async function checkReceiptAnchored(opts: {
     };
   }
 
-  const { explicitPeak } = parseReceipt(opts.receiptCbor);
   if (opts.genesisCbor === undefined) {
     throw new Error(
       "genesis is required to locate the receipt peak on-chain without a recomputed peak",
     );
   }
   const trustRoot = await decodeTrustRootFromGenesis(opts.genesisCbor);
-  if (explicitPeak === null && !(trustRoot instanceof CryptoKey)) {
-    // Detached receipts locate their peak via the ES256 signature; a
-    // KS256 root cannot verify here (same surface as `no_es256_trust_key`).
+  if (!(trustRoot instanceof CryptoKey)) {
+    // A -01 receipt's peak is always detached: it is located by the ES256
+    // signature; a KS256 root cannot verify here (same surface as
+    // `no_es256_trust_key`).
     return {
       accumulator: [],
       size: 0n,
@@ -300,19 +332,12 @@ export async function checkReceiptAnchored(opts: {
   }
 
   const state = await fetchOnChainLogState(opts);
+  const receipt = decodeInclusionReceipt(opts.receiptCbor);
 
   let matchedPeak: number | null = null;
   for (let i = 0; i < state.accumulator.length; i++) {
-    const peak = state.accumulator[i]!;
-    if (explicitPeak !== null) {
-      if (bytesEqual(explicitPeak, peak)) {
-        matchedPeak = i;
-        break;
-      }
-    } else if (
-      await verifyCoseSign1WithParsedKey(opts.receiptCbor, trustRoot as CryptoKey, {
-        detachedPayload: peak,
-      })
+    if (
+      await verifyReceiptSignature(receipt, state.accumulator[i]!, [trustRoot])
     ) {
       matchedPeak = i;
       break;

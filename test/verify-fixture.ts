@@ -22,14 +22,19 @@ import {
 import { encodeCborDeterministic } from "@forestrie/encoding";
 import {
   buildDelegationToBeSignedKs256,
-  encodeIntKeyCbor,
   normalizeEs256SignatureLowS,
 } from "@forestrie/delegation-cose";
+import {
+  encodeInclusionReceipt,
+  encodeTsLeafData,
+  statementEntryDigest,
+} from "@forestrie/receipt-verify";
 import { keccak256, hexToBytes } from "viem";
 import { generatePrivateKey, privateKeyToAccount, sign } from "viem/accounts";
 import {
   calculateRoot,
   createSyncHasher,
+  leafValue,
   type Proof,
 } from "@forestrie/merklelog";
 import { buildV2MassifBytes } from "./create-receipt-fixture.js";
@@ -45,11 +50,19 @@ const GENESIS_SCHEMA_V2 = 2;
 const COSE_ALG_ES256 = -7;
 const COSE_ALG_KS256 = -65799;
 
-/** Forestrie-Grant COSE unprotected header labels. */
-const HEADER_IDTIMESTAMP = -65537;
+/** Forestrie-Grant COSE unprotected header labels (ADR-0072 D3, D5). */
 const HEADER_FORESTRIE_GRANT_V0 = -65538;
+const HEADER_RECEIPTS = 394;
 
 const VDS_COSE_RECEIPT_PROOFS_TAG = 396;
+
+/** `{1: -7, 395: 3}`: a receipt of inclusion's protected header. */
+const RECEIPT_PROTECTED_HEADER = cborBytes(
+  new Map<number, unknown>([
+    [1, -7],
+    [COSE_LABEL_VDS, VDS_MMR_CONSISTENCY],
+  ]),
+);
 
 export const FIXTURE_LOG_ID = "660e8400-e29b-41d4-a716-446655440001";
 
@@ -62,13 +75,11 @@ function cborBytes(value: unknown): Uint8Array {
 
 /**
  * Wrap already-encoded CBOR bytes in a `tag(18)` head (COSE_Sign1), matching
- * the real sealer's wire shape (go-merklelog checkpoints are tag-18 wrapped;
- * `decodeCborUnwrapCose` in `@forestrie/receipt-verify` unwraps it but also
- * tolerates an untagged array, so this only affects byte-shape fidelity, not
- * decode success). `encodeCborDeterministic` never emits tags itself (see its
- * module doc); tag 18's head is a single byte — major type 6, value 18 < 24
- * encodes as `0xC0 | 18 = 0xD2` — so prepending it is exact and needs no
- * separate encoder.
+ * the real sealer's wire shape (go-merklelog checkpoints are tag-18 wrapped).
+ * `encodeCborDeterministic` never emits tags itself (see its module doc);
+ * tag 18's head is a single byte — major type 6, value 18 < 24 encodes as
+ * `0xC0 | 18 = 0xD2` — so prepending it is exact and needs no separate
+ * encoder.
  */
 function wrapCoseSign1Tag(bytes: Uint8Array): Uint8Array {
   const out = new Uint8Array(bytes.length + 1);
@@ -99,9 +110,9 @@ export function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// --- grant commitment + univocity leaf hash (mirror of receipt-verify
-// internals, which are not exported; the golden test proves parity because
-// verifyGrantReceiptOffline accepts receipts built from these). ---
+// --- grant entry-digest + -01 leaf value (mirror of receipt-verify
+// internals; the golden test proves parity because verifyGrantReceiptOffline
+// accepts receipts built from these). ---
 
 function grantFlags32(flags: Uint8Array): Uint8Array {
   const out = new Uint8Array(32);
@@ -113,6 +124,7 @@ function grantFlags32(flags: Uint8Array): Uint8Array {
   return out;
 }
 
+/** A grant's entry-digest: the inner hash of its packed fields (D3). */
 export async function grantCommitmentHash(grant: Grant): Promise<Uint8Array> {
   const logId = toPaddedWire32(grant.logId);
   const flags32 = grantFlags32(grant.grant);
@@ -136,14 +148,42 @@ export async function grantCommitmentHash(grant: Grant): Promise<Uint8Array> {
   return sha256(preimage);
 }
 
-export async function univocityLeafHash(
+/**
+ * A signed statement's COSE_Sign1 envelope (ADR-0072 D2): tag 18, protected
+ * `{1: -7}`, empty unprotected header, `payload` attached. The signature is
+ * a placeholder: the entry-digest and the receipt checks never read it.
+ */
+export function buildStatement(payload: Uint8Array): Uint8Array {
+  const protectedInner = cborBytes(new Map<number, unknown>([[1, -7]]));
+  return wrapCoseSign1Tag(
+    cborBytes([protectedInner, new Map(), payload, new Uint8Array(64)]),
+  );
+}
+
+/** An idtimestamp's 8 big-endian bytes as a bigint. */
+export function idtimestampOf(idtimestampBe8: Uint8Array): bigint {
+  return new DataView(
+    idtimestampBe8.buffer,
+    idtimestampBe8.byteOffset,
+    8,
+  ).getBigUint64(0, false);
+}
+
+/**
+ * The -01 leaf at `mmrIndex` (ADR-0072 D1): it commits the entry-digest, the
+ * ts-leaf-data `0x01 ‖ idtimestamp` and the node's position.
+ */
+export async function leafAt(
+  mmrIndex: bigint,
   idtimestampBe8: Uint8Array,
-  grantCommitment: Uint8Array,
+  entryDigest: Uint8Array,
 ): Promise<Uint8Array> {
-  const preimage = new Uint8Array(8 + grantCommitment.length);
-  preimage.set(idtimestampBe8.slice(-8));
-  preimage.set(grantCommitment, 8);
-  return sha256(preimage);
+  return leafValue(
+    await createSyncHasher(),
+    mmrIndex,
+    encodeTsLeafData(idtimestampOf(idtimestampBe8)),
+    entryDigest,
+  );
 }
 
 // --- minimal MMR inclusion proof (port of canopy test helper) ---
@@ -223,35 +263,43 @@ async function signPeak(
 }
 
 /**
- * Build a checkpoint peak receipt: COSE Sign1 with the MMR inclusion proof
- * in unprotected header 396 and the peak either detached (payload nil) or
- * attached (payload = peak).
+ * Build a -01 receipt of inclusion (ADR-0072 D9, D10): tag 18, protected
+ * `{1: -7, 395: 3}`, one array-form proof `[index, path, ts-leaf-data]` at
+ * 396 and the peak detached. `idtimestampBe8` gives the leaf's ts-leaf-data;
+ * leave it out for an interior node.
  */
 export async function buildPeakReceipt(opts: {
   signer: CryptoKeyPair;
   peak: Uint8Array;
   proof: Proof;
-  attachPeak?: boolean;
+  idtimestampBe8?: Uint8Array;
   proofPathOverride?: Uint8Array[];
   /** Label-1000 delegation certificate bytes (FOR-297). */
   delegationCert?: Uint8Array;
 }): Promise<Uint8Array> {
-  const protectedInner = cborBytes(new Map<number, unknown>([[1, -7]]));
-  const sig = await signPeak(opts.signer, protectedInner, opts.peak);
+  const sig = normalizeEs256SignatureLowS(
+    await signPeak(opts.signer, RECEIPT_PROTECTED_HEADER, opts.peak),
+  );
   const mmrIndex = opts.proof.mmrIndex ?? opts.proof.leafIndex ?? 0n;
-  const inclusionProofEntry = new Map<number, unknown>([
-    [1, mmrIndex],
-    [2, opts.proofPathOverride ?? opts.proof.path],
-  ]);
-  const unprotEntries: [number, unknown][] = [
-    [VDS_COSE_RECEIPT_PROOFS_TAG, new Map<number, unknown>([[-1, [inclusionProofEntry]]])],
-  ];
+  const extras = new Map<number, unknown>();
   if (opts.delegationCert !== undefined) {
-    unprotEntries.push([1000, opts.delegationCert]);
+    extras.set(1000, opts.delegationCert);
   }
-  const unprot = new Map<number, unknown>(unprotEntries);
-  const payload = opts.attachPeak ? opts.peak : null;
-  return cborBytes([protectedInner, unprot, payload, sig]);
+  return encodeInclusionReceipt({
+    protectedHeader: RECEIPT_PROTECTED_HEADER,
+    extras,
+    proofs: [
+      {
+        mmrIndex,
+        path: opts.proofPathOverride ?? opts.proof.path,
+        tsLeafData:
+          opts.idtimestampBe8 === undefined
+            ? null
+            : encodeTsLeafData(idtimestampOf(opts.idtimestampBe8)),
+      },
+    ],
+    signature: sig,
+  });
 }
 
 /**
@@ -422,20 +470,25 @@ export function grantWithData(logId: string, grantData: Uint8Array): Grant {
   };
 }
 
-/** Forestrie-Grant COSE Sign1 (transparent statement profile) for --committed-grant. */
+/**
+ * Forestrie-Grant COSE Sign1 (transparent statement profile) for
+ * --committed-grant: the fields at -65538 and, as the payload, their inner
+ * hash (D3). `receipts` ride in the array at 394 once the grant is sequenced.
+ */
 export async function buildGrantCose(
   grantPayloadCbor: Uint8Array,
-  idtimestampBe8: Uint8Array,
+  grant: Grant,
+  receipts?: Uint8Array[],
 ): Promise<Uint8Array> {
   const protectedInner = cborBytes(new Map<number, unknown>([[1, -7]]));
   const unprot = new Map<number, unknown>([
     [HEADER_FORESTRIE_GRANT_V0, grantPayloadCbor],
-    [HEADER_IDTIMESTAMP, idtimestampBe8],
   ]);
+  if (receipts !== undefined) unprot.set(HEADER_RECEIPTS, receipts);
   return cborBytes([
     protectedInner,
     unprot,
-    await sha256(grantPayloadCbor),
+    await grantCommitmentHash(grant),
     new Uint8Array(64), // signature is not checked by decodeForestrieGrantCose
   ]);
 }
@@ -444,7 +497,7 @@ export type VerifyFixture = {
   genesisCbor: Uint8Array;
   ks256GenesisCbor: Uint8Array;
   receiptCbor: Uint8Array;
-  attachedPeakReceiptCbor: Uint8Array;
+  /** The receipt with one flipped bit in its path: it reaches another peak. */
   tamperedPathReceiptCbor: Uint8Array;
   /**
    * Child-log shaped receipt (FOR-297): sealed by a delegated key whose
@@ -452,7 +505,7 @@ export type VerifyFixture = {
    * verify fails `delegation_invalid`; chain-anchored may still pass.
    */
   delegatedChildReceiptCbor: Uint8Array;
-  /** Child-shaped receipt (attached peak) whose proof path is tampered —
+  /** Child-shaped receipt whose proof path is tampered —
    * under a correct `--known-log-key` the cert and signature resolve but
    * inclusion must fail (FOR-297 D1 negative). */
   tamperedPathChildReceiptCbor: Uint8Array;
@@ -520,8 +573,8 @@ export async function buildVerifyFixture(): Promise<VerifyFixture> {
     grantWithData(FIXTURE_LOG_ID, new Uint8Array(64).fill(0xaa)),
   );
   const inner1 = await grantCommitmentHash(grant);
-  const leaf0Hash = await univocityLeafHash(new Uint8Array(8).fill(0x01), inner0);
-  const leaf1Hash = await univocityLeafHash(idtimestampBe8, inner1);
+  const leaf0Hash = await leafAt(0n, new Uint8Array(8).fill(0x01), inner0);
+  const leaf1Hash = await leafAt(mmrIndex, idtimestampBe8, inner1);
 
   const getHash = (i: bigint) => (i === 0n ? leaf0Hash : leaf1Hash);
   const proof: Proof = {
@@ -535,20 +588,16 @@ export async function buildVerifyFixture(): Promise<VerifyFixture> {
     signer: rootKeyPair,
     peak,
     proof,
+    idtimestampBe8,
   });
-  const attachedPeakReceiptCbor = await buildPeakReceipt({
-    signer: rootKeyPair,
-    peak,
-    proof,
-    attachPeak: true,
-  });
+  // A path with one flipped bit reaches a peak nobody signed or anchored.
   const badPath = proof.path.map((p) => new Uint8Array(p));
   badPath[0]![0]! ^= 0xff;
   const tamperedPathReceiptCbor = await buildPeakReceipt({
     signer: rootKeyPair,
     peak,
     proof,
-    attachPeak: true,
+    idtimestampBe8,
     proofPathOverride: badPath,
   });
 
@@ -560,6 +609,7 @@ export async function buildVerifyFixture(): Promise<VerifyFixture> {
     signer: childSealerKeyPair,
     peak,
     proof,
+    idtimestampBe8,
     delegationCert: await buildDelegationCert(
       childOwnerKeyPair,
       childSealerKeyPair.publicKey,
@@ -569,7 +619,7 @@ export async function buildVerifyFixture(): Promise<VerifyFixture> {
     signer: childSealerKeyPair,
     peak,
     proof,
-    attachPeak: true,
+    idtimestampBe8,
     proofPathOverride: badPath,
     delegationCert: await buildDelegationCert(
       childOwnerKeyPair,
@@ -592,8 +642,8 @@ export async function buildVerifyFixture(): Promise<VerifyFixture> {
   // the new covering peak (old-accumulator compatibility).
   const inner3 = await sha256(new Uint8Array([0xd3]));
   const inner4 = await sha256(new Uint8Array([0xd4]));
-  const leaf3Hash = await univocityLeafHash(new Uint8Array(8).fill(0x03), inner3);
-  const leaf4Hash = await univocityLeafHash(new Uint8Array(8).fill(0x04), inner4);
+  const leaf3Hash = await leafAt(3n, new Uint8Array(8).fill(0x03), inner3);
+  const leaf4Hash = await leafAt(4n, new Uint8Array(8).fill(0x04), inner4);
   const node5 = await calculateRoot(
     hasher,
     leaf3Hash,
@@ -624,14 +674,13 @@ export async function buildVerifyFixture(): Promise<VerifyFixture> {
   );
 
   const grantPayloadCbor = encodeGrantPayload(grant);
-  const grantCoseCbor = await buildGrantCose(grantPayloadCbor, idtimestampBe8);
+  const grantCoseCbor = await buildGrantCose(grantPayloadCbor, grant);
   const grantCoseB64 = Buffer.from(grantCoseCbor).toString("base64");
 
   return {
     genesisCbor,
     ks256GenesisCbor,
     receiptCbor,
-    attachedPeakReceiptCbor,
     tamperedPathReceiptCbor,
     delegatedChildReceiptCbor,
     tamperedPathChildReceiptCbor,
@@ -690,7 +739,7 @@ export async function buildKs256Fixture(opts?: {
   wrongSigner?: boolean;
   /** The certificate's validity window ended before the leaf time. */
   expired?: boolean;
-  /** Leaf commits SHA-256(payload) (the `verify` statement path) instead of the grant. */
+  /** Leaf commits the entry-digest of a statement carrying this payload (the `verify` path) instead of the grant. */
   statementPayload?: Uint8Array;
 }): Promise<{
   peak: Uint8Array;
@@ -698,6 +747,8 @@ export async function buildKs256Fixture(opts?: {
   genesisCbor: Uint8Array;
   receiptCbor: Uint8Array;
   grantCoseB64: string;
+  /** The statement the leaf commits, when `statementPayload` was given. */
+  statement: Uint8Array | undefined;
   idtimestampBe8: Uint8Array;
   rootAddress: Uint8Array;
   certDigest: Uint8Array;
@@ -729,11 +780,16 @@ export async function buildKs256Fixture(opts?: {
   const inner0 = await grantCommitmentHash(
     grantWithData(FIXTURE_LOG_ID, new Uint8Array(20).fill(0xaa)),
   );
-  const inner1 = opts?.statementPayload
-    ? await sha256(opts.statementPayload)
-    : await grantCommitmentHash(grant);
-  const leaf0Hash = await univocityLeafHash(new Uint8Array(8).fill(0x01), inner0);
-  const leaf1Hash = await univocityLeafHash(idtimestampBe8, inner1);
+  const statement =
+    opts?.statementPayload !== undefined
+      ? buildStatement(opts.statementPayload)
+      : undefined;
+  const inner1 =
+    statement !== undefined
+      ? await statementEntryDigest(statement)
+      : await grantCommitmentHash(grant);
+  const leaf0Hash = await leafAt(0n, new Uint8Array(8).fill(0x01), inner0);
+  const leaf1Hash = await leafAt(1n, idtimestampBe8, inner1);
   const getHash = (i: bigint) => (i === 0n ? leaf0Hash : leaf1Hash);
   const proof: Proof = {
     path: inclusionProofForIndex(getHash, 1n, 1n),
@@ -765,7 +821,7 @@ export async function buildKs256Fixture(opts?: {
   certSignature.set(hexToBytes(sig.r), 0);
   certSignature.set(hexToBytes(sig.s), 32);
   certSignature[64] = sig.yParity ?? 0;
-  const delegationCert = encodeIntKeyCbor([
+  const delegationCert = cborBytes([
     tbs.protectedBytes,
     new Map<number, unknown>(),
     tbs.payloadBytes,
@@ -776,6 +832,7 @@ export async function buildKs256Fixture(opts?: {
     signer: sealer,
     peak,
     proof,
+    idtimestampBe8,
     delegationCert,
   });
   const genesisCbor = cborBytes(
@@ -788,16 +845,14 @@ export async function buildKs256Fixture(opts?: {
       [LABEL_LOG_ID, toPaddedWire32(uuidToBytes(FIXTURE_LOG_ID))],
     ]),
   );
-  const grantCoseCbor = await buildGrantCose(
-    encodeGrantPayload(grant),
-    idtimestampBe8,
-  );
+  const grantCoseCbor = await buildGrantCose(encodeGrantPayload(grant), grant);
   return {
     peak,
     entryIdHex: entryIdHexFor(idtimestampBe8, 1n),
     genesisCbor,
     receiptCbor,
     grantCoseB64: Buffer.from(grantCoseCbor).toString("base64"),
+    statement,
     idtimestampBe8,
     rootAddress,
     certDigest,
@@ -857,8 +912,9 @@ export async function buildKs256ChainFixture(opts?: {
   const inner0 = await grantCommitmentHash(
     grantWithData(FIXTURE_LOG_ID, new Uint8Array(20).fill(0xaa)),
   );
-  const leaf0Hash = await univocityLeafHash(new Uint8Array(8).fill(0x01), inner0);
-  const leaf1Hash = await univocityLeafHash(
+  const leaf0Hash = await leafAt(0n, new Uint8Array(8).fill(0x01), inner0);
+  const leaf1Hash = await leafAt(
+    1n,
     idtimestampBe8,
     await grantCommitmentHash(grant),
   );
@@ -869,11 +925,13 @@ export async function buildKs256ChainFixture(opts?: {
   };
   const peak = await calculateRoot(hasher, leaf1Hash, proof, 1n);
   // Growth to 7 nodes buries the receipt's peak (node 2) as in the ES256 chain.
-  const leaf3Hash = await univocityLeafHash(
+  const leaf3Hash = await leafAt(
+    3n,
     new Uint8Array(8).fill(0x03),
     await sha256(new Uint8Array([0xd3])),
   );
-  const leaf4Hash = await univocityLeafHash(
+  const leaf4Hash = await leafAt(
+    4n,
     new Uint8Array(8).fill(0x04),
     await sha256(new Uint8Array([0xd4])),
   );
@@ -928,7 +986,7 @@ export async function buildKs256ChainFixture(opts?: {
     certs.push({ digest, signature });
     return {
       sealer,
-      cert: encodeIntKeyCbor([
+      cert: cborBytes([
         tbs.protectedBytes,
         new Map<number, unknown>(),
         tbs.payloadBytes,
@@ -961,6 +1019,7 @@ export async function buildKs256ChainFixture(opts?: {
     signer: first.sealer,
     peak,
     proof,
+    idtimestampBe8,
     delegationCert: first.cert,
   });
   const genesisCbor = cborBytes(
@@ -973,7 +1032,7 @@ export async function buildKs256ChainFixture(opts?: {
       [LABEL_LOG_ID, toPaddedWire32(uuidToBytes(FIXTURE_LOG_ID))],
     ]),
   );
-  const grantCoseCbor = await buildGrantCose(encodeGrantPayload(grant), idtimestampBe8);
+  const grantCoseCbor = await buildGrantCose(encodeGrantPayload(grant), grant);
   return {
     genesisCbor,
     receiptCbor,

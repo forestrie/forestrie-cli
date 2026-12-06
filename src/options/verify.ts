@@ -11,11 +11,11 @@ import {
  *
  * Offline verification against a cached checkpoint — no network during the core
  * verify. Every receipt is a standard COSE Receipt (MMR profile); the two
- * commands differ only in how the leaf ContentHash payload is obtained:
+ * commands differ only in how the leaf's entry-digest is obtained:
  *
  * - `verify` (this file, {@link VerifyOptions}): the generic, SCITT-compatible
  *   path. The caller supplies the EXACT registered payload (`--payload`, e.g. a
- *   signed statement COSE); the leaf commits `SHA-256(idtimestamp ‖ SHA-256(payload))`.
+ *   signed statement COSE); its entry-digest is the data-hash (ADR-0072 D2).
  * - `verify-grant` ({@link VerifyGrantOptions}): a thin wrapper for forestrie
  *   authority grants — it derives the grant commitment preimage from a
  *   structured grant and verifies it as the payload.
@@ -239,10 +239,11 @@ export type VerifyOptions = ForestrieCommonOptions &
     genesis: string | undefined;
     /** COSE receipt file to verify. */
     receipt: string;
-    /** The EXACT registered payload (leaf commits SHA-256 of these bytes). */
+    /**
+     * The EXACT registered statement (its entry-digest is the data-hash,
+     * protocol ADR-0072 D2). The idtimestamp comes from the receipt (D1).
+     */
     payload: string;
-    /** SCRAPI entry id — supplies the leaf idtimestamp. */
-    entryId: string;
   };
 
 export function parseVerifyOptions(args: LooseParsedArgs): VerifyOptions {
@@ -257,7 +258,6 @@ export function parseVerifyOptions(args: LooseParsedArgs): VerifyOptions {
     genesis: requiredTrustAnchor(args, anchorFields.knownLogKey),
     receipt: requiredStringOption(args, "receipt"),
     payload: requiredStringOption(args, "payload"),
-    entryId: requiredStringOption(args, "entry-id"),
   };
   return options;
 }
@@ -274,8 +274,6 @@ export type VerifyGrantOptions = ForestrieCommonOptions &
     committedGrant: string | undefined;
     /** Grant CBOR file (alternative to --committed-grant). */
     committedGrantFile: string | undefined;
-    /** Entry id within the grant CBOR (used with --committed-grant-file). */
-    entryId: string | undefined;
   };
 
 export function parseVerifyGrantOptions(
@@ -293,21 +291,14 @@ export function parseVerifyGrantOptions(
     receipt: requiredStringOption(args, "receipt"),
     committedGrant: optionalStringOption(args, "committed-grant", "GRANT_B64"),
     committedGrantFile: optionalStringOption(args, "committed-grant-file"),
-    entryId: optionalStringOption(args, "entry-id"),
   };
   if (
     options.committedGrant === undefined &&
     options.committedGrantFile === undefined
   ) {
     throw new Error(
-      "either --committed-grant or --committed-grant-file (grant CBOR, with --entry-id) is required",
+      "either --committed-grant or --committed-grant-file is required",
     );
-  }
-  if (
-    options.committedGrantFile !== undefined &&
-    options.entryId === undefined
-  ) {
-    throw new Error("--committed-grant-file requires --entry-id");
   }
   return options;
 }

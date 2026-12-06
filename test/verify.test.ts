@@ -21,6 +21,8 @@ import {
 import {
   decodeCborDeterministic,
   encodeCborDeterministic,
+  encodeGrantPayload,
+  readCoseSign1,
 } from "@forestrie/encoding";
 import { grantCommitmentHashFromGrant } from "@forestrie/receipt-verify";
 import { runFetchAccumulator } from "../src/main/fetch-accumulator.js";
@@ -42,6 +44,7 @@ import {
   encodeLogStateResult,
   FIXTURE_LOG_ID,
   generateP256KeyPair,
+  grantWithData,
   tamperSignature,
   type VerifyFixture,
 } from "./verify-fixture.js";
@@ -62,7 +65,6 @@ beforeAll(async () => {
   writeFileSync(file("genesis.cbor"), fx.genesisCbor);
   writeFileSync(file("ks256-genesis.cbor"), fx.ks256GenesisCbor);
   writeFileSync(file("receipt.cbor"), fx.receiptCbor);
-  writeFileSync(file("receipt-attached.cbor"), fx.attachedPeakReceiptCbor);
   writeFileSync(file("receipt-bad-path.cbor"), fx.tamperedPathReceiptCbor);
   writeFileSync(file("receipt-bad-sig.cbor"), tamperSignature(fx.receiptCbor));
   writeFileSync(file("receipt-garbage.cbor"), new Uint8Array([1, 2, 3]));
@@ -130,51 +132,48 @@ describe("forestrie verify — offline (no network)", () => {
     expect(r.stderr).not.toContain("failed");
   });
 
-  test("golden pass with --committed-grant-file CBOR + --entry-id", async () => {
+  test("golden pass with --committed-grant-file CBOR", async () => {
     const r = await verifyInProcess(
       baseArgs({
         "committed-grant": undefined,
         "committed-grant-file": file("grant.cbor"),
-        "entry-id": fx.entryIdHex,
       }),
     );
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toContain("PASS");
   });
 
-  test("golden pass with --committed-grant raw payload + --entry-id", async () => {
+  test("golden pass with --committed-grant raw payload: the idtimestamp is the receipt's, no --entry-id", async () => {
     const r = await verifyInProcess(
       baseArgs({
         "committed-grant": Buffer.from(fx.grantPayloadCbor).toString("base64"),
-        "entry-id": fx.entryIdHex,
       }),
     );
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toContain("PASS");
   });
 
-  test("golden pass with an attached-peak receipt", async () => {
+  test("a receipt with an attached payload is refused at stage=parse (D10.2)", async () => {
+    // The peak is always detached: attach the real peak and the receipt is
+    // receipt_malformed, however well it would otherwise verify.
+    const sign1 = readCoseSign1(fx.receiptCbor);
+    const attached = encodeCborDeterministic([
+      sign1.protectedBstr,
+      sign1.unprotected,
+      fx.peak,
+      sign1.signature,
+    ]);
+    const withTag = new Uint8Array(attached.length + 1);
+    withTag[0] = 0xd2;
+    withTag.set(attached, 1);
+    writeFileSync(file("receipt-attached.cbor"), withTag);
     const r = await verifyInProcess(
-      baseArgs({ receipt: file("receipt-attached.cbor") }),
-    );
-    expect(r.exitCode).toBe(0);
-  });
-
-  test("raw payload --committed-grant without --entry-id is a structured input error (F3)", async () => {
-    const r = await verifyInProcess(
-      baseArgs({
-        "committed-grant": Buffer.from(fx.grantPayloadCbor).toString(
-          "base64",
-        ),
-        json: true,
-      }),
+      baseArgs({ receipt: file("receipt-attached.cbor"), json: true }),
     );
     expect(r.exitCode).toBe(1);
-    const report = JSON.parse(r.stdout) as VerifyErrorReport;
-    expect(report.error).toBe("verify_input_failed");
-    expect(report.command).toBe("verify");
-    expect(report.stage).toBe("input");
-    expect(report.message).toMatch(/--entry-id/);
+    const report = jsonReport(r.stdout);
+    expect(report.stage).toBe("parse");
+    expect(report.reason).toBe("receipt_malformed");
   });
 
   test("missing genesis file: --json owns stdout with the error envelope (F3)", async () => {
@@ -207,6 +206,24 @@ describe("forestrie verify — offline (no network)", () => {
     expect(report.stage).toBe("input");
   });
 
+  test("a refused Forestrie-Grant COSE reports the COSE refusal once, not a raw-payload failure", async () => {
+    // Signed payload no longer the hash of the -65538 fields (the -00 shape).
+    const cose = new Uint8Array(fx.grantCoseCbor);
+    cose[cose.length - 64 - 2 - 1]! ^= 0xff; // last payload byte; 0x58 0x40 + 64-byte signature follow
+    const r = await verifyInProcess(
+      baseArgs({
+        "committed-grant": Buffer.from(cose).toString("base64"),
+        json: true,
+      }),
+    );
+    expect(r.exitCode).toBe(1);
+    const report = JSON.parse(r.stdout) as VerifyErrorReport;
+    expect(report.stage).toBe("input");
+    expect(report.message).toBe(
+      "grant_payload_mismatch: the -65538 fields do not hash to the signed payload",
+    );
+  });
+
   test("tampered signature fails at stage=signature, exit 1", async () => {
     const r = await verifyInProcess(
       baseArgs({ receipt: file("receipt-bad-sig.cbor"), json: true }),
@@ -218,20 +235,14 @@ describe("forestrie verify — offline (no network)", () => {
     expect(report.reason).toBe("signature_invalid");
   });
 
-  test("tampered proof path fails at stage=inclusion, exit 1", async () => {
+  test("tampered proof path reaches a peak nobody signed: stage=signature, exit 1", async () => {
     const r = await verifyInProcess(
       baseArgs({ receipt: file("receipt-bad-path.cbor"), json: true }),
     );
     expect(r.exitCode).toBe(1);
     const report = jsonReport(r.stdout);
-    expect(report.stage).toBe("inclusion");
-    expect(report.reason).toBe("inclusion_failed");
-    expect(report.stages).toEqual([
-      { stage: "parse", status: "ok" },
-      { stage: "signature", status: "ok" },
-      { stage: "inclusion", status: "failed", reason: "inclusion_failed" },
-      { stage: "binding", status: "skipped" },
-    ]);
+    expect(report.stage).toBe("signature");
+    expect(report.reason).toBe("signature_invalid");
   });
 
   test("garbage receipt fails at stage=parse, exit 1", async () => {
@@ -244,17 +255,20 @@ describe("forestrie verify — offline (no network)", () => {
   });
 
   test("wrong grant fails verification, exit 1", async () => {
-    const other = Buffer.from(fx.grantPayloadCbor).toString("base64");
-    // Same grant bytes but a different idtimestamp — leaf no longer matches.
+    // A different grant has a different entry-digest — the leaf no longer matches.
+    const other = encodeGrantPayload(
+      grantWithData(FIXTURE_LOG_ID, new Uint8Array(64).fill(0x7e)),
+    );
     const r = await verifyInProcess(
       baseArgs({
-        "committed-grant": other,
-        "entry-id": "0f0f0f0f0f0f0f0f0000000000000001",
+        "committed-grant": Buffer.from(other).toString("base64"),
         json: true,
       }),
     );
     expect(r.exitCode).toBe(1);
-    expect(jsonReport(r.stdout).ok).toBe(false);
+    const report = jsonReport(r.stdout);
+    expect(report.ok).toBe(false);
+    expect(report.stage).toBe("signature");
   });
 
   test("KS256 genesis root with a certificate-less receipt surfaces ks256_root_requires_delegation", async () => {
@@ -372,15 +386,6 @@ describe("forestrie verify — chain-anchored mode", () => {
     ).toBe(
       "0xeecac1b7" + toContractLogId(FIXTURE_LOG_ID).slice(2),
     );
-  });
-
-  test("anchored: explicit-peak receipt is byte-compared", async () => {
-    const r = await verifyInProcess(
-      chainArgs({ receipt: file("receipt-attached.cbor") }),
-      rpcFetch(encodeLogStateResult([fx.peak], 3n)),
-    );
-    expect(r.exitCode).toBe(0);
-    expect(jsonReport(r.stdout).anchor?.matchedPeak).toBe(0);
   });
 
   test("buried peak: honest-old receipt fails as peak_not_current, never tamper-shaped (FOR-368)", async () => {
@@ -517,6 +522,17 @@ describe("verify-anchored helpers", () => {
     expect(toContractLogId(FIXTURE_LOG_ID.replaceAll("-", ""))).toBe(expected);
     expect(toContractLogId(expected)).toBe(expected);
     expect(() => toContractLogId("not-a-log-id")).toThrow(/--log-id/);
+  });
+
+  test("toContractLogId refuses a 32-byte hex id with a non-zero high half (ADR-0076)", () => {
+    const nonZeroHigh = "0x" + "ab".repeat(16) + FIXTURE_LOG_ID.replaceAll("-", "");
+    expect(() => toContractLogId(nonZeroHigh)).toThrow(
+      /high 16 bytes|zero high half/,
+    );
+    // One set bit anywhere in the high half is enough.
+    const oneBit =
+      "0x" + "00".repeat(15) + "01" + FIXTURE_LOG_ID.replaceAll("-", "");
+    expect(() => toContractLogId(oneBit)).toThrow(/zero high half/);
   });
 
   test("decodeLogStateResult round-trips encodeLogStateResult", () => {
@@ -865,14 +881,15 @@ describe("forestrie verify-grant — caller-known log key (FOR-297 D1)", () => {
     expect(report.reason).toBe("known_key_mismatch");
   });
 
-  test("correct known key + tampered proof path → inclusion fails", async () => {
+  test("correct known key + tampered proof path → the signed peak is not the one reached", async () => {
     const r = await verifyInProcess(
       knownKeyArgs({ receipt: file("receipt-child-bad-path.cbor") }),
     );
     expect(r.exitCode).toBe(1);
     const report = jsonReport(r.stdout);
     expect(report.ok).toBe(false);
-    expect(report.stage).toBe("inclusion");
+    expect(report.stage).toBe("signature");
+    expect(report.reason).toBe("signature_invalid");
   });
 
   test("known key also verifies the ROOT-log receipt (cert chained to the owner)", async () => {
@@ -1103,6 +1120,29 @@ describe("forestrie verify-grant — known accumulator snapshot (FOR-297 D5)", (
     const report = JSON.parse(r.stdout) as VerifyErrorReport;
     expect(report.error).toBe("anchor_check_failed");
     expect(report.message).toContain("bound to log");
+  });
+
+  test("a 64-hex --log-id with a non-zero high half is refused in accumulator mode (ADR-0076)", async () => {
+    // The snapshot carries the same bad id, so the binding comparison alone
+    // would agree: only the zero-high-half check can refuse it.
+    const badId = contractLogIdBytes(FIXTURE_LOG_ID);
+    badId[0] = 0x01;
+    const snap = snapshotFile(
+      "acc-high-half.cbor",
+      snapshotBytes({ logId: badId }),
+    );
+    const r = await verifyInProcess(
+      baseArgs({
+        receipt: file("receipt-child.cbor"),
+        "known-accumulator": snap,
+        "log-id": Buffer.from(badId).toString("hex"),
+        json: true,
+      }),
+    );
+    expect(r.exitCode).toBe(1);
+    const report = JSON.parse(r.stdout) as VerifyErrorReport;
+    expect(report.error).toBe("anchor_check_failed");
+    expect(report.message).toContain("non-zero high half");
   });
 
   test("--known-accumulator conflicts with a live chain read", () => {
@@ -1654,12 +1694,24 @@ describe("anchor hardening: stale snapshots, pre-v2 genesis, guard branches", ()
   });
 
   for (const mode of ["chain", "accumulator"] as const) {
-    test(`${mode}: an attached peak whose inclusion proof fails is never trusted (guard, called directly)`, async () => {
+    test(`${mode}: a tampered path reaches a peak the anchor does not hold, however the offline verdict reads (guard, called directly)`, async () => {
       const out = createCaptureOut(0);
       const saved = process.exitCode;
       process.exitCode = 0;
       const realFetch = globalThis.fetch;
-      globalThis.fetch = forbiddenFetch;
+      // The chain holds the honest peak at size 3; the tampered path reaches
+      // another one. (A -01 peak is always recomputed from the entry-digest
+      // and the path: it is never taken from the receipt on its word.)
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { method: string };
+        const result =
+          body.method === "eth_call"
+            ? encodeLogStateResult([fx.peak], 3n)
+            : [];
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
       try {
         await finishVerify(
           out,
@@ -1676,12 +1728,9 @@ describe("anchor hardening: stale snapshots, pre-v2 genesis, guard branches", ()
             genesisCbor: undefined,
             receiptCbor: fx.tamperedPathReceiptCbor,
           },
-          // The offline verifier is told "ok": the guard must still refuse.
+          // The offline verifier is told "ok": the anchor must still refuse.
           { ok: true, stage: "binding" },
-          {
-            idtimestampBe8: fx.idtimestampBe8,
-            inner: () => grantCommitmentHashFromGrant(fx.grant),
-          },
+          { entryDigest: () => grantCommitmentHashFromGrant(fx.grant) },
         );
       } finally {
         globalThis.fetch = realFetch;
@@ -1690,7 +1739,7 @@ describe("anchor hardening: stale snapshots, pre-v2 genesis, guard branches", ()
       process.exitCode = saved;
       const text = out.lines.map((l) => l.text).join("\n");
       expect(exitCode).toBe(1);
-      expect(text).toContain("inclusion proof does not verify");
+      expect(text).toMatch(/peak_not_current|peak_not_in_known_accumulator/);
       expect(text).not.toContain('"ok": true');
     });
   }

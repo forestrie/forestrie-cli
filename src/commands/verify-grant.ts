@@ -40,18 +40,13 @@ export default defineForestrieCommand({
     "committed-grant": {
       type: "string",
       description:
-        "Grant committed at the receipt's leaf, base64 (env GRANT_B64); or use --committed-grant-file + --entry-id",
+        "Grant committed at the receipt's leaf, base64 (env GRANT_B64); or use --committed-grant-file",
       valueHint: "base64",
     },
     "committed-grant-file": {
       type: "string",
       description: "Grant CBOR file (alternative to --committed-grant)",
       valueHint: "path",
-    },
-    "entry-id": {
-      type: "string",
-      description: "Entry id within the grant CBOR (with --committed-grant-file)",
-      valueHint: "id",
     },
     univocity: {
       type: "string",

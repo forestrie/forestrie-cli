@@ -1,16 +1,26 @@
 /**
  * Structural decode for `forestrie decode-receipt` (FOR-346).
  *
- * `parseReceipt` (`@forestrie/receipt-verify`) does the load-bearing
- * receipt parse (COSE_Sign1 shape, tag-18 tolerance, payload rules,
- * header 396 inclusion proof). This module turns that result into a
- * display model: protected header contents (which `parseReceipt` leaves
- * as opaque bstr), named labels, and JSON-safe values. Unknown labels
- * are carried through raw — never dropped.
+ * `decodeInclusionReceipt` (`@forestrie/receipt-verify`) does the
+ * load-bearing receipt parse of the draft -01 form (COSE_Sign1 under tag
+ * 18, deterministic CBOR, payload rules, the array-form inclusion proof
+ * `[index, path, ? ts-leaf-data]` at header 396). This module turns that
+ * result into a display model: protected header contents (which the
+ * decoder leaves as opaque bstr), named labels, the ts-leaf-data, and
+ * JSON-safe values. Unknown labels are carried through raw — never
+ * dropped.
  */
 
-import { parseReceipt } from "@forestrie/receipt-verify";
-import { coseUnprotectedToMap, decodeCoseSign1 } from "@forestrie/encoding";
+import {
+  decodeCoseSign1,
+  readCoseSign1,
+  type DecodedCoseSign1,
+} from "@forestrie/encoding";
+import {
+  decodeInclusionReceipt,
+  readTsLeafData,
+  type InclusionReceipt,
+} from "@forestrie/receipt-verify";
 
 import {
   CborDecodeError,
@@ -36,7 +46,6 @@ export type DecodeReceiptStage =
   | "input"
   | "envelope"
   | "cose-sign1"
-  | "payload"
   | "protected-header"
   | "inclusion-proof";
 
@@ -101,11 +110,20 @@ export type DecodedReceipt = {
     | { detached: true }
     | { detached: false; byteLength: number; hex: string };
   signature: { byteLength: number; hex: string };
-  /** MMR inclusion proof summary (header 396, key -1). */
+  /** MMR inclusion proof summary (header 396, key -1; draft -01 array form). */
   inclusion: {
     mmrIndex: string;
     pathLength: number;
     path: string[];
+    /**
+     * The leaf's ts-leaf-data, `0x01 ‖ idtimestamp` (ADR-0072 D1); null
+     * when the proof carries none, as an interior node's does.
+     */
+    tsLeafData: {
+      hex: string;
+      /** The idtimestamp, decimal, when the bytes are the D1 form. */
+      idtimestamp: string | null;
+    } | null;
     /** 32-byte peak hash when the payload is attached; null when detached. */
     peakHex: string | null;
     peakSource: "payload" | "derived at verify time (detached payload)";
@@ -200,17 +218,14 @@ function decodeCwtClaims(claims: CborValue): DecodedClaim[] {
   return out;
 }
 
-/** Classify a `parseReceipt` failure by the stage that rejected the input. */
-function classifyParseReceiptError(error: unknown): DecodeReceiptError {
+/** Classify a receipt decode failure by the stage that rejected the input. */
+function classifyDecodeError(error: unknown): DecodeReceiptError {
   const message = error instanceof Error ? error.message : String(error);
-  if (/COSE Sign1/i.test(message)) {
-    return new DecodeReceiptError("cose-sign1", message);
-  }
-  if (/payload/i.test(message)) {
-    return new DecodeReceiptError("payload", message);
-  }
-  if (/header 396|proof/i.test(message)) {
+  if (/inclusion proof|ts-leaf-data|\b396\b|proofs/i.test(message)) {
     return new DecodeReceiptError("inclusion-proof", message);
+  }
+  if (/COSE_Sign1|COSE Sign1/i.test(message)) {
+    return new DecodeReceiptError("cose-sign1", message);
   }
   // Anything else came out of the CBOR envelope decode.
   return new DecodeReceiptError("envelope", message);
@@ -226,19 +241,30 @@ export function decodeReceipt(receiptBytes: Uint8Array): DecodedReceipt {
     throw new DecodeReceiptError("input", "receipt is empty (0 bytes)");
   }
 
-  // Tag tolerance: parseReceipt accepts both; record which form we got.
+  // A -01 receipt of inclusion is tagged 18 (the decoder requires it).
   // Tag 18 with a 1-byte argument encodes as the initial byte 0xd2.
   const tag = receiptBytes[0] === 0xd2 ? COSE_SIGN1_TAG : null;
 
-  let parsed: ReturnType<typeof parseReceipt>;
+  let receipt: InclusionReceipt;
+  let sign1: DecodedCoseSign1;
   try {
-    parsed = parseReceipt(receiptBytes);
+    receipt = decodeInclusionReceipt(receiptBytes);
+    sign1 = readCoseSign1(receiptBytes, { tag: "required" });
   } catch (error) {
-    throw classifyParseReceiptError(error);
+    throw classifyDecodeError(error);
   }
-  const [protectedBstr, unprotectedRaw, payload, signature] = parsed.coseSign1;
+  const proof = receipt.proofs[0];
+  if (receipt.proofs.length !== 1 || proof === undefined) {
+    throw new DecodeReceiptError(
+      "inclusion-proof",
+      `a receipt of inclusion carries exactly one inclusion proof (header 396), got ${receipt.proofs.length}`,
+    );
+  }
+  const protectedBstr = sign1.protectedBstr;
+  const signature = sign1.signature;
+  const payload = receipt.payload;
 
-  // Protected header: parseReceipt keeps it opaque (signed bytes); open it.
+  // Protected header: the decoder keeps it opaque (signed bytes); open it.
   let protectedMap: Map<CborValue, CborValue>;
   try {
     protectedMap = decodeCborMap(protectedBstr);
@@ -278,8 +304,8 @@ export function decodeReceipt(receiptBytes: Uint8Array): DecodedReceipt {
     }
   }
 
-  // Unprotected header: already decoded by parseReceipt's CBOR pass.
-  const unprotectedMap = coseUnprotectedToMap(unprotectedRaw);
+  // Unprotected header: already decoded by the strict COSE_Sign1 reader.
+  const unprotectedMap = sign1.unprotected;
   const unprotectedEntries: DecodedHeaderEntry[] = [];
   let delegation: DecodedReceipt["unprotected"]["delegation"] = null;
   let peakReceipts: DecodedReceipt["unprotected"]["peakReceipts"] = null;
@@ -295,8 +321,18 @@ export function decodeReceipt(receiptBytes: Uint8Array): DecodedReceipt {
     }
   }
 
-  const path = parsed.proof.path.map(bytesToHex);
-  const peakHex = parsed.explicitPeak ? bytesToHex(parsed.explicitPeak) : null;
+  const path = proof.path.map(bytesToHex);
+  const peakHex = payload !== null ? bytesToHex(payload) : null;
+  let tsLeafData: DecodedReceipt["inclusion"]["tsLeafData"] = null;
+  if (proof.tsLeafData !== null) {
+    let idtimestamp: string | null = null;
+    try {
+      idtimestamp = readTsLeafData(proof.tsLeafData).toString(10);
+    } catch {
+      // Not the D1 form: show the bytes, name no idtimestamp.
+    }
+    tsLeafData = { hex: bytesToHex(proof.tsLeafData), idtimestamp };
+  }
 
   return {
     byteLength: receiptBytes.length,
@@ -315,15 +351,15 @@ export function decodeReceipt(receiptBytes: Uint8Array): DecodedReceipt {
       peakReceipts,
     },
     payload:
-      payload instanceof Uint8Array
+      payload !== null
         ? { detached: false, byteLength: payload.length, hex: bytesToHex(payload) }
         : { detached: true },
     signature: { byteLength: signature.length, hex: bytesToHex(signature) },
     inclusion: {
-      // parseReceipt always sets mmrIndex; Proof marks it optional.
-      mmrIndex: (parsed.proof.mmrIndex ?? 0n).toString(10),
+      mmrIndex: proof.mmrIndex.toString(10),
       pathLength: path.length,
       path,
+      tsLeafData,
       peakHex,
       peakSource: peakHex
         ? "payload"

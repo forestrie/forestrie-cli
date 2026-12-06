@@ -53,6 +53,15 @@ function labelPrefix(entry: DecodedHeaderEntry): string {
     : `${entry.label} (unknown label)`;
 }
 
+/** `0x01 ‖ idtimestamp` read strictly (ADR-0072 D1), or the raw bytes. */
+function describeTsLeafData(
+  ts: NonNullable<DecodedReceipt["inclusion"]["tsLeafData"]>,
+): string {
+  return ts.idtimestamp !== null
+    ? `${ts.hex} — version 1, idtimestamp ${ts.idtimestamp}`
+    : `${ts.hex} — not the 0x01 ‖ idtimestamp form (ts_leaf_data_unsupported)`;
+}
+
 type Line = { depth: number; text: string; last?: boolean };
 
 /** Render one unprotected 396 verifiable-proofs map as sub-lines. */
@@ -71,17 +80,25 @@ function proofLines(
     const head = kind ? `${key} (${kind})` : `${key} (unknown proof kind)`;
     if (Number(key) === -1) {
       // Inclusion proofs — expand from the verified summary.
+      // The -01 array form: one proof, `[index, path, ? ts-leaf-data]`.
       lines.push({ depth, text: `${head}: 1 entry` });
       lines.push({
         depth: depth + 1,
-        text: `1 (mmr index): ${receipt.inclusion.mmrIndex}`,
+        text: `[0] (mmr index): ${receipt.inclusion.mmrIndex}`,
       });
       lines.push({
         depth: depth + 1,
-        text: `2 (path): ${receipt.inclusion.pathLength} × 32-byte hashes`,
+        text: `[1] (path): ${receipt.inclusion.pathLength} × 32-byte hashes`,
       });
       for (const [i, hash] of receipt.inclusion.path.entries()) {
         lines.push({ depth: depth + 2, text: `[${i}] ${shortHex(hash)}` });
+      }
+      const ts = receipt.inclusion.tsLeafData;
+      if (ts !== null) {
+        lines.push({
+          depth: depth + 1,
+          text: `[2] (ts-leaf-data): ${describeTsLeafData(ts)}`,
+        });
       }
       continue;
     }
@@ -279,6 +296,11 @@ export function renderReceipt(receipt: DecodedReceipt): string {
     "MMR inclusion",
     `  mmr index:    ${inclusion.mmrIndex}`,
     `  path length:  ${inclusion.pathLength}`,
+    `  ts-leaf-data: ${
+      inclusion.tsLeafData !== null
+        ? describeTsLeafData(inclusion.tsLeafData)
+        : "none"
+    }`,
     `  peak:         ${peak}`,
   ].join("\n");
 }

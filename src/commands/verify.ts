@@ -10,7 +10,7 @@ export default defineForestrieCommand({
   meta: {
     name: "verify",
     description:
-      "Verify a receipt offline against the cached checkpoint (ES256; no network) — the standard, SCITT-compatible closer. Give the EXACT registered payload (--payload, e.g. the signed statement) + its --entry-id. Add --univocity/--log-id/--rpc-url to also check the on-chain accumulator [FOR-347]",
+      "Verify a receipt offline against the cached checkpoint (ES256; no network) — the standard, SCITT-compatible closer. Give the EXACT registered statement (--payload, the signed statement COSE): its entry-digest is recomputed and the idtimestamp is read from the receipt. Add --univocity/--log-id/--rpc-url to also check the on-chain accumulator [FOR-347]",
   },
   args: {
     genesis: {
@@ -40,14 +40,8 @@ export default defineForestrieCommand({
     payload: {
       type: "string",
       description:
-        "The EXACT registered payload whose SHA-256 the leaf commits (e.g. the signed statement COSE). A standard COSE Receipt proves leaf = SHA-256(idtimestamp || SHA-256(payload))",
+        "The EXACT registered statement (the signed statement COSE, tagged or not). Its entry-digest is the data-hash of its protected header and payload (draft -01), which the receipt's leaf commits with the receipt's own ts-leaf-data",
       valueHint: "path",
-      required: true,
-    },
-    "entry-id": {
-      type: "string",
-      description: "SCRAPI entry id — supplies the leaf idtimestamp",
-      valueHint: "id",
       required: true,
     },
     univocity: {

@@ -12,11 +12,15 @@ import {
   loadCreateReceiptArtifacts,
   type CreateReceiptArtifacts,
 } from "../lib/create-receipt-inputs.js";
-import { grantCommitmentHashFromGrant } from "@forestrie/receipt-verify";
+import {
+  grantCommitmentHashFromGrant,
+  statementEntryDigest,
+} from "@forestrie/receipt-verify";
 import {
   loadPayloadVerifyArtifacts,
   loadVerifyArtifacts,
 } from "../lib/verify-inputs.js";
+import { toContractLogId } from "../lib/verify-anchored.js";
 import { loadCheckpointChainFiles } from "../lib/verify-checkpoint-chain.js";
 import {
   assertSnapshotBinding,
@@ -562,7 +566,8 @@ function loadFreshenSnapshot(
   // the binding it has no target for.)
   assertSnapshotBinding(snapshot, {
     univocity: options.univocity,
-    logId: options.logId,
+    logId:
+      options.logId === undefined ? undefined : toContractLogId(options.logId),
   });
   return snapshot;
 }
@@ -570,15 +575,15 @@ function loadFreshenSnapshot(
 /** The stale receipt + its leaf inputs, from whichever leaf source was given. */
 type FreshenLeaf = {
   receiptCbor: Uint8Array;
-  /** Leaf ContentHash: `SHA-256(payload)` (statement) or the grant commitment. */
-  inner: Uint8Array;
-  idtimestampBe8: Uint8Array;
+  /** The statement's data-hash, or the grant's inner hash (ADR-0072 D2, D3). */
+  entryDigest: Uint8Array;
 };
 
 /**
- * Load the stale receipt + recompute the leaf ContentHash the same way `verify`
- * does — from `--payload` (statement: `SHA-256(payload)`) or the committed grant
- * (`--committed-grant`/`-file`). Options parsing guarantees exactly one.
+ * Load the stale receipt + recompute the entry-digest the same way `verify`
+ * does — from `--payload` (the statement's data-hash) or the committed grant
+ * (`--committed-grant`/`-file`: its inner hash). Options parsing guarantees
+ * exactly one.
  */
 async function loadFreshenLeaf(
   options: CreateReceiptOptions,
@@ -588,22 +593,22 @@ async function loadFreshenLeaf(
       genesis: undefined,
       receipt: options.receipt!,
       payload: options.payload,
-      entryId: options.entryId!,
     });
-    const inner = new Uint8Array(
-      await crypto.subtle.digest("SHA-256", new Uint8Array(a.payload)),
-    );
-    return { receiptCbor: a.receiptCbor, inner, idtimestampBe8: a.idtimestampBe8 };
+    return {
+      receiptCbor: a.receiptCbor,
+      entryDigest: await statementEntryDigest(a.statement),
+    };
   }
-  const a = loadVerifyArtifacts({
+  const a = await loadVerifyArtifacts({
     genesis: undefined,
     receipt: options.receipt!,
     committedGrant: options.committedGrant,
     committedGrantFile: options.committedGrantFile,
-    entryId: options.entryId,
   });
-  const inner = await grantCommitmentHashFromGrant(a.grant);
-  return { receiptCbor: a.receiptCbor, inner, idtimestampBe8: a.idtimestampBe8 };
+  return {
+    receiptCbor: a.receiptCbor,
+    entryDigest: await grantCommitmentHashFromGrant(a.grant),
+  };
 }
 
 /** Build the FreshenResult from whichever tile-free source the flags selected. */
@@ -619,8 +624,7 @@ async function freshenFromSource(
     );
     return freshenFromCalldataChain({
       oldReceiptBytes: leaf.receiptCbor,
-      inner: leaf.inner,
-      idtimestampBe8: leaf.idtimestampBe8,
+      entryDigest: leaf.entryDigest,
       univocity: options.univocity!,
       logId: options.logId!,
       rpcUrl: options.rpcUrl!,
@@ -631,8 +635,7 @@ async function freshenFromSource(
   const chain = loadCheckpointChainFiles(options.checkpointChain!);
   return freshenFromSthChain({
     oldReceiptBytes: leaf.receiptCbor,
-    inner: leaf.inner,
-    idtimestampBe8: leaf.idtimestampBe8,
+    entryDigest: leaf.entryDigest,
     checkpoints: chain.checkpoints,
     sourceRefs: chain.files.map((f) => basename(f)),
     knownAccumulator,

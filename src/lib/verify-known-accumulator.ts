@@ -4,11 +4,13 @@ import {
   computeAccumulatorPeak,
   decodeKnownAccumulator,
   encodeKnownAccumulator,
-  parseReceipt,
-  univocityLeafHash,
   type KnownAccumulator,
 } from "@forestrie/receipt-verify";
-import { type AnchorCheck } from "./verify-anchored.js";
+import {
+  receiptLeafIndex,
+  receiptLeafValue,
+  type AnchorCheck,
+} from "./verify-anchored.js";
 
 /**
  * Snapshot artifact (type, encode, decode, binding assertion) hoisted to
@@ -67,9 +69,8 @@ export type SnapshotAnchorCheck = AnchorCheck & {
 export async function checkReceiptAnchoredToSnapshot(opts: {
   snapshot: KnownAccumulator;
   receiptCbor: Uint8Array;
-  idtimestampBe8: Uint8Array;
-  /** Leaf ContentHash: SHA-256(payload) or the grant commitment hash. */
-  inner: Uint8Array;
+  /** The entry-digest: the statement's data-hash or a grant's inner hash. */
+  entryDigest: Uint8Array;
   /** Recomputed receipt peak (leaf + receipt proof path, no signature). */
   recomputedPeak: Uint8Array;
   /** Local massif blob enabling proof-path extension for stale snapshots. */
@@ -83,9 +84,7 @@ export async function checkReceiptAnchoredToSnapshot(opts: {
     blockHashHex: bytesToHex(snapshot.blockHash),
   };
 
-  const { proof } = parseReceipt(opts.receiptCbor);
-  const leafMmrIndex =
-    proof.leafIndex !== undefined ? proof.leafIndex : proof.mmrIndex!;
+  const leafMmrIndex = receiptLeafIndex(opts.receiptCbor);
 
   // 1. Newer-than-snapshot fails CLOSED — staleness limits coverage, never
   // validity, so the remedy is a refresh, not a pass.
@@ -117,7 +116,10 @@ export async function checkReceiptAnchoredToSnapshot(opts: {
     };
   }
 
-  const leafHash = await univocityLeafHash(opts.idtimestampBe8, opts.inner);
+  const leafHash = await receiptLeafValue({
+    receiptCbor: opts.receiptCbor,
+    entryDigest: opts.entryDigest,
+  });
   let computed: Awaited<ReturnType<typeof computeAccumulatorPeak>>;
   try {
     computed = await computeAccumulatorPeak({
@@ -132,8 +134,8 @@ export async function checkReceiptAnchoredToSnapshot(opts: {
     );
   }
   if (!bytesEqual(computed.leafValue, leafHash)) {
-    // The massif's leaf disagrees with the payload-derived commitment — the
-    // extension cannot bind this payload.
+    // The massif's leaf disagrees with the leaf the entry-digest and receipt
+    // commit — the extension cannot bind this entry.
     return {
       ...base,
       anchored: false,

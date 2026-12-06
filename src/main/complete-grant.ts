@@ -14,7 +14,7 @@ import {
  * from a checkpoint (+ local massif) — grants are derivable from log data,
  * not operator-issued. The offline twin of `register-grant`'s completion:
  * locate the grant's leaf in the massif, rebuild its inclusion receipt against
- * the checkpoint's pre-signed peak, and attach receipt + idtimestamp with no
+ * the checkpoint's pre-signed peak, and attach the receipt (394) with no
  * re-signing.
  */
 
@@ -256,7 +256,7 @@ export async function runCompleteGrant(
     completed.sealedSize.toString(10),
     completed.certCopied ? "yes" : "no",
   );
-  emit("complete-grant: receipt    — %d bytes attached (header 396)", completed.receiptBytes);
+  emit("complete-grant: receipt    — %d bytes attached (header 394)", completed.receiptBytes);
   if (options.outB64 !== undefined) {
     emit("complete-grant: wrote completed grant (base64) to %s", options.outB64);
   } else {

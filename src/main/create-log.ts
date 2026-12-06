@@ -396,7 +396,6 @@ export async function runCreateLog(
     const completedB64 = completeGrantBase64(
       built.grantBase64,
       result.receipt,
-      result.entryIdHex,
     );
     if (options.outB64 !== undefined) {
       try {

@@ -8,9 +8,9 @@
  * Pure over bytes: decode the grant, locate its leaf in the massif by content
  * hash (`findGrantLeafInMassif` — recovers mmrIndex + the sequenced
  * idtimestamp), rebuild the leaf's inclusion receipt against the checkpoint's
- * pre-signed peak (`deriveCheckpointReceipt`), and attach receipt (396) +
- * idtimestamp (−65537) into the grant's unprotected headers with NO re-signing.
- * No network, no key.
+ * pre-signed peak (`deriveCheckpointReceipt`), and attach it, in an array at
+ * 394, into the grant's unprotected headers with NO re-signing. The receipt's
+ * ts-leaf-data carries the idtimestamp (ADR-0072 D1, D5). No network, no key.
  */
 import {
   decodeForestrieGrantCose,
@@ -41,6 +41,8 @@ export type CompleteGrantReason =
   | "checkpoint_consistency_invalid"
   | "checkpoint_does_not_cover_leaf"
   | "leaf_not_in_massif"
+  | "index_not_a_leaf"
+  | "leaf_record_missing"
   | "derive_failed";
 
 export class CompleteGrantFailure extends Error {
@@ -60,7 +62,7 @@ export class CompleteGrantFailure extends Error {
 }
 
 /** Which input supplied the entry-id idtimestamp half. */
-export type IdtimestampSource = "massif" | "override" | "grant";
+export type IdtimestampSource = "massif" | "override";
 
 export type DeriveCompletedGrantInput = {
   /** Registered (uncompleted) grant, Forestrie-Grant header base64 (trimmed). */
@@ -99,6 +101,12 @@ function mmrIndexToBe8Hex(mmrIndex: bigint): string {
   return bytesToHex(out);
 }
 
+function bytesToBigint(bytes: Uint8Array): bigint {
+  let v = 0n;
+  for (const b of bytes) v = (v << 8n) | BigInt(b);
+  return v;
+}
+
 function isAllZero(bytes: Uint8Array): boolean {
   for (const b of bytes) if (b !== 0) return false;
   return true;
@@ -115,7 +123,6 @@ function isAllZero(bytes: Uint8Array): boolean {
 function resolveIdtimestamp(
   fromMassif: Uint8Array,
   override: Uint8Array | undefined,
-  fromGrant: Uint8Array,
 ): { idtimestampBe8: Uint8Array; source: IdtimestampSource } {
   if (!isAllZero(fromMassif)) {
     return { idtimestampBe8: fromMassif, source: "massif" };
@@ -123,14 +130,11 @@ function resolveIdtimestamp(
   if (override !== undefined && !isAllZero(override)) {
     return { idtimestampBe8: override, source: "override" };
   }
-  if (!isAllZero(fromGrant)) {
-    return { idtimestampBe8: fromGrant, source: "grant" };
-  }
   throw new CompleteGrantFailure(
     "parse",
     "idtimestamp_unresolved",
-    "could not resolve the leaf idtimestamp from the massif, --idtimestamp, " +
-      "or the grant — supply --idtimestamp",
+    "could not resolve the leaf idtimestamp from the massif or " +
+      "--idtimestamp — supply --idtimestamp",
   );
 }
 
@@ -142,11 +146,10 @@ export async function deriveCompletedGrant(
   input: DeriveCompletedGrantInput,
 ): Promise<CompletedGrant> {
   // 1. Decode the signed grant statement into its Grant payload (+ any
-  //    already-embedded idtimestamp).
-  let grant: ReturnType<typeof decodeForestrieGrantCose>["grant"];
-  let grantIdtimestampBe8: Uint8Array;
+  //    the grant's receipt, if it already carries one).
+  let grant: Awaited<ReturnType<typeof decodeForestrieGrantCose>>["grant"];
   try {
-    ({ grant, idtimestampBe8: grantIdtimestampBe8 } = decodeForestrieGrantCose(
+    ({ grant } = await decodeForestrieGrantCose(
       base64ToBytes(input.grantBase64),
     ));
   } catch (err) {
@@ -184,7 +187,6 @@ export async function deriveCompletedGrant(
   const { idtimestampBe8, source } = resolveIdtimestamp(
     located.idtimestampBe8,
     input.idtimestampOverride,
-    grantIdtimestampBe8,
   );
 
   // 3. Rebuild the leaf's inclusion receipt against the checkpoint's pre-signed
@@ -195,6 +197,7 @@ export async function deriveCompletedGrant(
       massifBytes: input.massifBytes,
       checkpointBytes: input.checkpointBytes,
       mmrIndex: located.mmrIndex,
+      idtimestamp: bytesToBigint(idtimestampBe8),
     });
   } catch (err) {
     if (err instanceof CreateReceiptFailure) {
@@ -209,13 +212,12 @@ export async function deriveCompletedGrant(
     throw new CompleteGrantFailure("derive", "derive_failed", errorMessage(err));
   }
 
-  // 4. Merge receipt (396) + idtimestamp (−65537) into the grant's unprotected
+  // 4. Merge the receipt (394, an array of one) into the grant's unprotected
   //    headers — no re-signing — and emit the completed grant base64.
   const entryIdHex = bytesToHex(idtimestampBe8) + mmrIndexToBe8Hex(located.mmrIndex);
   const completedBase64 = completeGrantBase64(
     input.grantBase64,
     derived.receiptCbor,
-    entryIdHex,
   );
 
   return {

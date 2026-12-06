@@ -18,7 +18,8 @@
  *
  * The leaf VALUE is not in the stale receipt (its payload is detached — verify
  * recomputes it), so freshen recomputes it exactly as `verify` does:
- * `univocityLeafHash(idtimestamp, inner)` (see the `inner` note below).
+ * the leaf hash of the entry-digest, the receipt's ts-leaf-data and the node
+ * index (see the `entryDigest` notes below).
  * `freshenReceipt` needs it for its fail-closed self-check (recomputed peak ==
  * folded accumulator peak), so a bad chain/leaf throws here rather than minting
  * a bad receipt.
@@ -32,8 +33,8 @@
  *   emission still needs a latest `.sth` supplied separately.
  */
 import {
+  decodeInclusionReceipt,
   freshenReceipt,
-  parseReceipt,
 } from "@forestrie/receipt-verify";
 import {
   calldataCheckpointChain,
@@ -41,7 +42,6 @@ import {
   type CheckpointLink,
   singleProofChain,
 } from "./checkpoint-provider.js";
-import { univocityLeafHash } from "./verify-anchored.js";
 import { bytesEqual } from "./bytes.js";
 import type { KnownAccumulator } from "./verify-known-accumulator.js";
 
@@ -73,10 +73,11 @@ export type FreshenResult = {
   details: FreshenDetails;
 };
 
-// The leaf value the freshened receipt must root to is recomputed exactly as
-// `verify` does: `univocityLeafHash(idtimestamp, inner)`, where `inner` is the
-// leaf ContentHash — `SHA-256(payload)` for a statement, or the grant commitment
-// hash for a grant. The caller supplies `inner`, so freshen is source-agnostic.
+// The leaf the freshened receipt must root to is recomputed by
+// `freshenReceipt` from the entry-digest (ADR-0072 D2, D3) and the stale
+// receipt's own ts-leaf-data and index (D1): the statement's data-hash, or
+// the grant's inner hash. The caller supplies the entry-digest, so freshen is
+// source-agnostic.
 
 /**
  * Shared emission: take the provider's links + a latest checkpoint, extend the
@@ -94,7 +95,7 @@ export type FreshenResult = {
  */
 async function emitFreshened(opts: {
   oldReceiptBytes: Uint8Array;
-  leafValue: Uint8Array;
+  entryDigest: Uint8Array;
   links: readonly CheckpointLink[];
   latestCheckpointBytes: Uint8Array;
   sourceRefs: string[];
@@ -102,7 +103,7 @@ async function emitFreshened(opts: {
 }): Promise<FreshenResult> {
   const result = await freshenReceipt({
     oldReceiptBytes: opts.oldReceiptBytes,
-    leafValue: opts.leafValue,
+    entryDigest: opts.entryDigest,
     // `freshenReceipt` takes chains; each link is one step, wrapped as a
     // one-proof chain — see `singleProofChain` in checkpoint-provider.ts.
     consistencyProofs: opts.links.map((l) =>
@@ -128,11 +129,11 @@ async function emitFreshened(opts: {
     knownAccumulatorMatched = true;
   }
 
-  const { proof } = parseReceipt(result.receipt);
+  const proof = decodeInclusionReceipt(result.receipt).proofs[0]!;
   return {
     receiptCbor: result.receipt,
     details: {
-      leafMmrIndex: proof.mmrIndex!,
+      leafMmrIndex: proof.mmrIndex,
       sealedSize: result.sealedSize,
       chainLinks: opts.links.length,
       proofLength: proof.path.length,
@@ -153,9 +154,8 @@ async function emitFreshened(opts: {
  */
 export async function freshenFromSthChain(opts: {
   oldReceiptBytes: Uint8Array;
-  /** Leaf ContentHash: `SHA-256(payload)` (statement) or the grant commitment. */
-  inner: Uint8Array;
-  idtimestampBe8: Uint8Array;
+  /** The statement's data-hash or the grant's inner hash. */
+  entryDigest: Uint8Array;
   checkpoints: readonly Uint8Array[];
   sourceRefs?: readonly string[];
   knownAccumulator?: KnownAccumulator | undefined;
@@ -163,14 +163,13 @@ export async function freshenFromSthChain(opts: {
   if (opts.checkpoints.length === 0) {
     throw new Error("--checkpoint-chain resolved to no checkpoints");
   }
-  const leafValue = await univocityLeafHash(opts.idtimestampBe8, opts.inner);
   const links = await sthCheckpointChain(
     opts.checkpoints,
     opts.sourceRefs !== undefined ? { sourceRefs: opts.sourceRefs } : {},
   );
   return emitFreshened({
     oldReceiptBytes: opts.oldReceiptBytes,
-    leafValue,
+    entryDigest: opts.entryDigest,
     links,
     latestCheckpointBytes: opts.checkpoints[opts.checkpoints.length - 1]!,
     // One entry per LINK, as the calldata path reports: a checkpoint that
@@ -195,9 +194,8 @@ export async function freshenFromSthChain(opts: {
  */
 export async function freshenFromCalldataChain(opts: {
   oldReceiptBytes: Uint8Array;
-  /** Leaf ContentHash: `SHA-256(payload)` (statement) or the grant commitment. */
-  inner: Uint8Array;
-  idtimestampBe8: Uint8Array;
+  /** The statement's data-hash or the grant's inner hash. */
+  entryDigest: Uint8Array;
   univocity: string;
   logId: string;
   rpcUrl: string;
@@ -205,7 +203,6 @@ export async function freshenFromCalldataChain(opts: {
   knownAccumulator?: KnownAccumulator | undefined;
   fetchImpl?: typeof fetch;
 }): Promise<FreshenResult> {
-  const leafValue = await univocityLeafHash(opts.idtimestampBe8, opts.inner);
   const links = await calldataCheckpointChain({
     univocity: opts.univocity,
     logId: opts.logId,
@@ -219,7 +216,7 @@ export async function freshenFromCalldataChain(opts: {
   }
   return emitFreshened({
     oldReceiptBytes: opts.oldReceiptBytes,
-    leafValue,
+    entryDigest: opts.entryDigest,
     links,
     latestCheckpointBytes: opts.latestCheckpointBytes,
     sourceRefs: links.map((l) => l.sourceRef ?? ""),

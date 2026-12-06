@@ -6,6 +6,11 @@ import {
   type AnchorChain,
   type PublishedStep,
 } from "../src/lib/anchor-wait.js";
+import {
+  decodeCborDeterministic,
+  encodeCborDeterministic,
+  encodeGrantPayload,
+} from "@forestrie/encoding";
 import type { OnChainLogState } from "../src/lib/verify-anchored.js";
 import {
   CHILD_LOG,
@@ -16,6 +21,7 @@ import {
 import {
   FIXTURE_LOG_ID,
   buildGenesisCbor,
+  buildGrantCose,
   buildPeakReceipt,
   generateP256KeyPair,
 } from "./verify-fixture.js";
@@ -83,6 +89,46 @@ beforeAll(async () => {
 });
 
 const WAIT = { timeoutMs: 60_000, intervalMs: 5_000 };
+
+describe("childAnchorTarget / rootAnchorTarget (-01 inputs)", () => {
+  test("a grant with no receipt at 394 is refused, naming the header", async () => {
+    const bare = await buildGrantCose(encodeGrantPayload(fx.grant), fx.grant);
+    await expect(
+      childAnchorTarget(Buffer.from(bare).toString("base64")),
+    ).rejects.toThrow(/no receipt \(header 394\)/);
+  });
+
+  test("a grant with two receipts at 394 is refused (receipt_count)", async () => {
+    const two = await buildGrantCose(encodeGrantPayload(fx.grant), fx.grant, [
+      fx.receiptCbor,
+      fx.receiptCbor7,
+    ]);
+    await expect(
+      childAnchorTarget(Buffer.from(two).toString("base64")),
+    ).rejects.toThrow(/receipt_count/);
+  });
+
+  test("the target's peak is read from the receipt's own ts-leaf-data and path", async () => {
+    const target = await childAnchorTarget(fx.completedGrantB64);
+    expect(Buffer.from(target.peak).toString("hex")).toBe(
+      Buffer.from(fx.peak).toString("hex"),
+    );
+    expect(target.leafMmrIndex).toBe(fx.leafMmrIndex);
+    expect("idtimestampBe8" in target).toBe(false);
+  });
+
+  test("a 32-byte genesis log id with a non-zero high half is refused (ADR-0076)", () => {
+    const genesis = decodeCborDeterministic(
+      buildGenesisCbor(new Uint8Array(64).fill(0x42)),
+    ) as Map<number, unknown>;
+    const id = new Uint8Array(genesis.get(-68010) as Uint8Array);
+    id[0] = 0x01;
+    genesis.set(-68010, id);
+    expect(() => rootAnchorTarget(encodeCborDeterministic(genesis))).toThrow(
+      /non-zero high half/,
+    );
+  });
+});
 
 describe("waitAnchored (child log)", () => {
   test("a child the contract initialized with its claimed owner and key is anchored, without the owner's state", async () => {

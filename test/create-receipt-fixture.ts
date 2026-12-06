@@ -18,6 +18,7 @@ import {
   type Grant,
 } from "@forestrie/encoding";
 import { encodeCborDeterministic } from "@forestrie/encoding";
+import { normalizeEs256SignatureLowS } from "@forestrie/delegation-cose";
 import {
   buildGenesisCbor,
   entryIdHexFor,
@@ -25,8 +26,9 @@ import {
   generateP256KeyPair,
   grantCommitmentHash,
   grantWithData,
-  univocityLeafHash,
+  leafAt,
 } from "./verify-fixture.js";
+import { encodeInclusionReceipt } from "@forestrie/receipt-verify";
 
 const SEAL_PEAK_RECEIPTS_LABEL = -65931;
 const DELEGATION_CERT_LABEL = 1000;
@@ -201,36 +203,50 @@ export async function positionCommittedInteriorHash(
 }
 
 /**
- * Raw pre-signed peak receipt as the sealer emits into the checkpoint:
- * detached (nil) payload, NO header 396 — the inclusion proof is attached
- * by the receipt builder.
+ * A pre-signed peak receipt as the sealer emits it into the checkpoint: a
+ * -01 receipt with a nil payload and no label 396, a signed peak waiting for
+ * its proof (ADR-0072 D9). The signature is low-s.
  */
 export async function signDetachedPeakReceipt(
   signer: CryptoKeyPair,
   peak: Uint8Array,
 ): Promise<Uint8Array> {
-  const protectedInner = cborBytes(new Map<number, unknown>([[1, -7]]));
+  const protectedInner = cborBytes(
+    new Map<number, unknown>([
+      [1, -7],
+      [COSE_LABEL_VDS, VDS_MMR_CONSISTENCY],
+    ]),
+  );
   const sigStructure = encodeSigStructure(
     protectedInner,
     new Uint8Array(0),
     peak,
   );
-  const sig = new Uint8Array(
-    await crypto.subtle.sign(
-      { name: "ECDSA", hash: "SHA-256" },
-      signer.privateKey,
-      sigStructure.buffer.slice(
-        sigStructure.byteOffset,
-        sigStructure.byteOffset + sigStructure.byteLength,
-      ) as ArrayBuffer,
+  const sig = normalizeEs256SignatureLowS(
+    new Uint8Array(
+      await crypto.subtle.sign(
+        { name: "ECDSA", hash: "SHA-256" },
+        signer.privateKey,
+        sigStructure.buffer.slice(
+          sigStructure.byteOffset,
+          sigStructure.byteOffset + sigStructure.byteLength,
+        ) as ArrayBuffer,
+      ),
     ),
   );
-  return cborBytes([protectedInner, new Map<number, unknown>(), null, sig]);
+  return encodeInclusionReceipt({
+    protectedHeader: protectedInner,
+    extras: new Map(),
+    proofs: [],
+    signature: sig,
+  });
 }
 
 export type FixtureLeaf = {
   grant: Grant;
   idtimestampBe8: Uint8Array;
+  /** The grant's entry-digest: what the leaf commits (ADR-0072 D3). */
+  entryDigest: Uint8Array;
   leafHash: Uint8Array;
   mmrIndex: bigint;
   entryIdHex: string;
@@ -265,15 +281,24 @@ async function fixtureLeaf(
 ): Promise<FixtureLeaf> {
   const grant = grantWithData(FIXTURE_LOG_ID, grantData);
   const idtimestampBe8 = new Uint8Array(8).fill(idFill);
-  const inner = await grantCommitmentHash(grant);
-  const leafHash = await univocityLeafHash(idtimestampBe8, inner);
+  const entryDigest = await grantCommitmentHash(grant);
+  const leafHash = await leafAt(mmrIndex, idtimestampBe8, entryDigest);
   return {
     grant,
     idtimestampBe8,
+    entryDigest,
     leafHash,
     mmrIndex,
     entryIdHex: entryIdHexFor(idtimestampBe8, mmrIndex),
   };
+}
+
+/** The massif leaf-table record for a fixture leaf: idtimestamp key, entry-digest. */
+function leafRecordOf(leaf: FixtureLeaf): {
+  idtimestampBe8: Uint8Array;
+  valueBytes: Uint8Array;
+} {
+  return { idtimestampBe8: leaf.idtimestampBe8, valueBytes: leaf.entryDigest };
 }
 
 export async function buildCreateReceiptFixture(): Promise<CreateReceiptFixture> {
@@ -300,6 +325,7 @@ export async function buildCreateReceiptFixture(): Promise<CreateReceiptFixture>
     massifHeight: 3,
     massifIndex: 0,
     logHashes: [n0, n1, n2, n3],
+    leafRecords: [leaf0, leaf1, leaf2].map(leafRecordOf),
   });
 
   const peakReceiptN2 = await signDetachedPeakReceipt(rootKeyPair, n2);
@@ -388,6 +414,7 @@ export async function buildMultiPeakFixture(): Promise<MultiPeakFixture> {
   const leafMMRIndexes = [0n, 1n, 3n, 4n, 7n, 8n, 10n];
   const leaves: MultiPeakLeaf[] = [];
   const leafHashes: Uint8Array[] = [];
+  const leafRecords: ReturnType<typeof leafRecordOf>[] = [];
   for (let i = 0; i < leafMMRIndexes.length; i++) {
     const idFill = 0x10 + i;
     const leaf = await fixtureLeaf(
@@ -402,6 +429,7 @@ export async function buildMultiPeakFixture(): Promise<MultiPeakFixture> {
       entryIdHex: leaf.entryIdHex,
     });
     leafHashes.push(leaf.leafHash);
+    leafRecords.push(leafRecordOf(leaf));
   }
   const [n0, n1, n3, n4, n7, n8, n10] = leafHashes as [
     Uint8Array, Uint8Array, Uint8Array, Uint8Array, Uint8Array, Uint8Array,
@@ -417,6 +445,7 @@ export async function buildMultiPeakFixture(): Promise<MultiPeakFixture> {
     massifHeight: 4,
     massifIndex: 0,
     logHashes: [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10],
+    leafRecords,
   });
 
   // Peak receipts in the sealer's order: peaks 6, 9, 10 (ascending mmr index).
@@ -433,6 +462,57 @@ export async function buildMultiPeakFixture(): Promise<MultiPeakFixture> {
     checkpoint: buildV2CheckpointBytes({ mmrSize: 11n, peakReceipts }),
     peakMMRIndexes: [6n, 9n, 10n],
     leaves,
+  };
+}
+
+export type SecondMassifFixture = {
+  rootKeyPair: CryptoKeyPair;
+  genesisCbor: Uint8Array;
+  massifBytes: Uint8Array;
+  /** Sealed size 10 — peaks at mmr indexes 6 and 9. */
+  checkpoint: Uint8Array;
+  /** The leaf at mmr index 8: ordinal 1 of massif 1. */
+  leaf8: FixtureLeaf;
+};
+
+/**
+ * Massif index 1 at height 3 (firstIndex 7): leaves at mmr indexes 7 and 8
+ * hold leaf-table ordinals 0 and 1 of this massif, though their leaf indexes
+ * are 4 and 5. Pins the massif offset in the leaf-table lookup.
+ */
+export async function buildSecondMassifFixture(): Promise<SecondMassifFixture> {
+  const rootKeyPair = await generateP256KeyPair();
+  const rootRaw = new Uint8Array(
+    (await crypto.subtle.exportKey(
+      "raw",
+      rootKeyPair.publicKey,
+    )) as ArrayBuffer,
+  );
+  const genesisCbor = buildGenesisCbor(rootRaw.slice(1));
+
+  const leaf7 = await fixtureLeaf(new Uint8Array(64).fill(0xc7), 0x07, 7n);
+  const leaf8 = await fixtureLeaf(new Uint8Array(64).fill(0xc8), 0x08, 8n);
+  const n9 = await positionCommittedInteriorHash(10n, leaf7.leafHash, leaf8.leafHash);
+  // The first massif's peak (mmr 6) is not read; any signed hash will do.
+  const n6 = new Uint8Array(32).fill(0x66);
+
+  return {
+    rootKeyPair,
+    genesisCbor,
+    massifBytes: buildV2MassifBytes({
+      massifHeight: 3,
+      massifIndex: 1,
+      logHashes: [leaf7.leafHash, leaf8.leafHash, n9],
+      leafRecords: [leaf7, leaf8].map(leafRecordOf),
+    }),
+    checkpoint: buildV2CheckpointBytes({
+      mmrSize: 10n,
+      peakReceipts: [
+        await signDetachedPeakReceipt(rootKeyPair, n6),
+        await signDetachedPeakReceipt(rootKeyPair, n9),
+      ],
+    }),
+    leaf8,
   };
 }
 

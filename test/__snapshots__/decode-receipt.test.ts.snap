@@ -2,9 +2,9 @@
 
 exports[`forestrie decode-receipt (CLI) --json output is stable (snapshot) 1`] = `
 {
-  "byteLength": 304,
+  "byteLength": 314,
   "inclusion": {
-    "mmrIndex": "5",
+    "mmrIndex": "4",
     "path": [
       "1111111111111111111111111111111111111111111111111111111111111111",
       "2222222222222222222222222222222222222222222222222222222222222222",
@@ -13,6 +13,10 @@ exports[`forestrie decode-receipt (CLI) --json output is stable (snapshot) 1`] =
     "pathLength": 3,
     "peakHex": null,
     "peakSource": "derived at verify time (detached payload)",
+    "tsLeafData": {
+      "hex": "010102030405060708",
+      "idtimestamp": "72623859790382856",
+    },
   },
   "payload": {
     "detached": true,
@@ -40,7 +44,7 @@ exports[`forestrie decode-receipt (CLI) --json output is stable (snapshot) 1`] =
       {
         "label": 395,
         "name": "verifiable data structure",
-        "note": "COSE receipts (RFC 9942)",
+        "note": "RFC 9942, -01",
         "value": 3,
       },
     ],
@@ -49,7 +53,7 @@ exports[`forestrie decode-receipt (CLI) --json output is stable (snapshot) 1`] =
       "hex": "6c6c6c6c6c6c6c6c6c6c6c6c",
     },
     "vds": {
-      "name": "MMR profile (draft-bryce, codepoint TBD)",
+      "name": "MMR profile (draft-ietf-scitt-receipts-mmr-profile-01, codepoint requested)",
       "value": 3,
     },
   },
@@ -67,17 +71,10 @@ exports[`forestrie decode-receipt (CLI) --json output is stable (snapshot) 1`] =
       {
         "label": 396,
         "name": "verifiable proofs",
-        "note": "COSE receipts (RFC 9942)",
+        "note": "RFC 9942, -01",
         "value": {
           "-1": [
-            {
-              "1": 5,
-              "2": [
-                "h'1111111111111111111111111111111111111111111111111111111111111111'",
-                "h'2222222222222222222222222222222222222222222222222222222222222222'",
-                "h'3333333333333333333333333333333333333333333333333333333333333333'",
-              ],
-            },
+            "h'83048358201111111111111111111111111111111111111111111111111111111111111111582022222222222222222222222222222222222222222222222222222222222222225820333333333333333333333333333333333333333333333333333333333333333349010102030405060708'",
           ],
         },
       },

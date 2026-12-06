@@ -2,13 +2,15 @@ import {
   buildReceiptOffline,
   checkpointConsistencyProof,
   computeAccumulatorPeak,
+  decodeInclusionReceipt,
   openMassifNodeStore,
   parseCheckpoint,
-  parseReceipt,
   peakMMRIndexes,
   type MassifNodeStore,
   type ParsedCheckpoint,
 } from "@forestrie/receipt-verify";
+import { indexHeight } from "@forestrie/merklelog";
+import { leafIdtimestamp } from "./leaf-idtimestamp.js";
 
 /**
  * Checkpoint-mode receipt derivation for `forestrie create-receipt`
@@ -31,6 +33,8 @@ export type CreateReceiptReason =
   | "checkpoint_consistency_invalid"
   | "checkpoint_does_not_cover_leaf"
   | "leaf_not_in_massif"
+  | "index_not_a_leaf"
+  | "leaf_record_missing"
   | "derive_failed";
 
 export class CreateReceiptFailure extends Error {
@@ -97,6 +101,12 @@ export async function deriveCheckpointReceipt(input: {
   massifBytes: Uint8Array;
   checkpointBytes: Uint8Array;
   mmrIndex: bigint;
+  /**
+   * The leaf's idtimestamp for its ts-leaf-data (ADR-0072 D1). Read from the
+   * massif's leaf table when omitted; a caller passes one only when the
+   * table does not record the key.
+   */
+  idtimestamp?: bigint | undefined;
 }): Promise<DerivedReceipt> {
   const { massifBytes, checkpointBytes, mmrIndex } = input;
 
@@ -169,9 +179,37 @@ export async function deriveCheckpointReceipt(input: {
     );
   }
 
+  // An interior node has no leaf-table record, and its receipt would carry
+  // a neighbouring leaf's ts-leaf-data (ADR-0072 D10.1).
+  if (indexHeight(mmrIndex) !== 0) {
+    fail(
+      "derive",
+      "index_not_a_leaf",
+      `mmrIndex ${mmrIndex} is an interior node, not a leaf: only a leaf ` +
+        `has an idtimestamp for its ts-leaf-data`,
+    );
+  }
+
+  const idtimestamp =
+    input.idtimestamp ??
+    leafIdtimestamp(massifBytes, store.massifHeight, store.massifIndex, mmrIndex);
+  if (idtimestamp === null) {
+    fail(
+      "derive",
+      "leaf_record_missing",
+      `the massif's leaf table holds no idtimestamp for leaf mmrIndex ` +
+        `${mmrIndex}, so its ts-leaf-data cannot be built`,
+    );
+  }
+
   let receiptCbor: Uint8Array;
   try {
-    receiptCbor = buildReceiptOffline({ massifBytes, checkpointBytes, mmrIndex });
+    receiptCbor = buildReceiptOffline({
+      massifBytes,
+      checkpointBytes,
+      mmrIndex,
+      idtimestamp,
+    });
   } catch (err) {
     fail("derive", "derive_failed", errorMessage(err));
   }
@@ -188,7 +226,7 @@ export async function deriveCheckpointReceipt(input: {
   // -65931 array and peakMMRIndexes share the sealer's descending-height /
   // ascending-mmr-index order (go-merklelog PeakHashes), so peakIndex maps
   // straight into peakMMRIndexes — no inversion.
-  const proofLength = parseReceipt(receiptCbor).proof.path.length;
+  const proofLength = decodeInclusionReceipt(receiptCbor).proofs[0]!.path.length;
   const peaks = peakMMRIndexes(sealedSize - 1n);
   let peakIndex: number;
   try {

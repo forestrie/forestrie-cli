@@ -31,20 +31,22 @@ import {
   generateP256KeyPair,
   grantCommitmentHash,
   inclusionProofForIndex,
-  univocityLeafHash,
+  leafAt,
 } from "./verify-fixture.js";
 
 export const OWNER_LOG = "7a6b5c4d-0000-4000-8000-000000000001";
 export const CHILD_LOG = "7a6b5c4d-0000-4000-8000-000000000002";
 
 export type ChildAnchorFixture = {
-  /** Completed create grant (receipt and idtimestamp attached), base64. */
+  /** Completed create grant (its one receipt at 394 attached), base64. */
   completedGrantB64: string;
+  /** The create grant itself. */
+  grant: Grant;
   /** The child's root key the grant names (64 bytes, ES256 x||y). */
   grantData: Uint8Array;
   receiptCbor: Uint8Array;
   idtimestampBe8: Uint8Array;
-  /** The grant commitment hash: the leaf's inner value. */
+  /** The grant's entry-digest (its inner hash): the leaf's content. */
   inner: Uint8Array;
   /** The grant's MMR index in the owner log. */
   leafMmrIndex: bigint;
@@ -73,17 +75,14 @@ export async function buildChildAnchorFixture(
   };
   const idtimestampBe8 = new Uint8Array(8).fill(0x02);
   const leaf = await receiptForLeaf(grant, idtimestampBe8);
-  const grantCose = await buildGrantCose(
-    encodeGrantPayload(grant),
-    idtimestampBe8,
-  );
+  const grantCose = await buildGrantCose(encodeGrantPayload(grant), grant);
   const completedGrantB64 = completeGrantBase64(
     Buffer.from(grantCose).toString("base64"),
     leaf.receiptCbor,
-    entryIdHexFor(idtimestampBe8, leaf.leafMmrIndex),
   );
   return {
     completedGrantB64,
+    grant,
     grantData: grantDataToBytes(grant.grantData),
     idtimestampBe8,
     ...leaf,
@@ -107,16 +106,19 @@ export async function receiptForLeaf(
 }> {
   const leafMmrIndex = 1n;
   const inner = await grantCommitmentHash(grant);
-  const leaf0 = await univocityLeafHash(
+  const leaf0 = await leafAt(
+    0n,
     new Uint8Array(8).fill(0x01),
     new Uint8Array(32).fill(0xaa),
   );
-  const leaf1 = await univocityLeafHash(idtimestampBe8, inner);
-  const leaf3 = await univocityLeafHash(
+  const leaf1 = await leafAt(leafMmrIndex, idtimestampBe8, inner);
+  const leaf3 = await leafAt(
+    3n,
     new Uint8Array(8).fill(0x03),
     new Uint8Array(32).fill(0xd3),
   );
-  const leaf4 = await univocityLeafHash(
+  const leaf4 = await leafAt(
+    4n,
     new Uint8Array(8).fill(0x04),
     new Uint8Array(32).fill(0xd4),
   );
@@ -140,11 +142,17 @@ export async function receiptForLeaf(
   const proof7: Proof = { path: [leaf0, node5], mmrIndex: leafMmrIndex };
   const peak7 = await calculateRoot(hasher, leaf1, proof7, leafMmrIndex);
   const signer = await generateP256KeyPair();
-  const receiptCbor = await buildPeakReceipt({ signer, peak, proof });
+  const receiptCbor = await buildPeakReceipt({
+    signer,
+    peak,
+    proof,
+    idtimestampBe8,
+  });
   const receiptCbor7 = await buildPeakReceipt({
     signer,
     peak: peak7,
     proof: proof7,
+    idtimestampBe8,
   });
   return { receiptCbor, inner, leafMmrIndex, peak, peak7, receiptCbor7 };
 }
